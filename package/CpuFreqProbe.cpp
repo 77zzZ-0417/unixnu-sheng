@@ -286,6 +286,7 @@ unsigned gBoostMs, gFrameMs, gFramePct, gFramePctP, gFramePctPrime;
 bool gHidBoost = true;
 bool gD0HidBoost = true;
 bool gGameKneeEnabled = true;
+bool gPanelOffSave = true;
 bool gAntiLmhEnabled = true;
 bool gMemBcmGameCapEnabled = true;
 bool gBoostEnabled;
@@ -789,8 +790,9 @@ unsigned findL3AtForVoted(int voted) {
 sheng_cpufreq_policy currentPolicy(uint32_t thermalLevelOverride = UINT32_MAX) {
     const uint32_t rawTherm = thermalLevelOverride != UINT32_MAX ? thermalLevelOverride : readThermalLevel();
     const uint32_t policyTherm = gThermalLegacy ? rawTherm : (rawTherm >= 3u ? rawTherm : 0u);
-    return sheng_cpufreq_compute_policy(readPowerMode(), readPanelOff(), policyTherm,
-                                        gFramePct, gFramePctP, gFramePctPrime);
+    return sheng_cpufreq_compute_policy_ex(readPowerMode(), readPanelOff(), policyTherm,
+                                           gFramePct, gFramePctP, gFramePctPrime,
+                                           gPanelOffSave ? 1u : 0u);
 }
 
 void quiesceForSleep() {
@@ -1108,6 +1110,8 @@ void governorThread(void *, wait_result_t) {
             d2Clipped ? 1 : 0, d2Stage2Clip ? 1 : 0, d1HotCores,
             effPressure, ns, gpuBusyPm, d1SumBusy);
         const uint8_t effPolicyThermPct = gThermalLegacy ? policy.thermal_pct : 100u;
+        const uint32_t effEFloorKHz = sheng_cpufreq_effective_e_floor_khz(
+            gEFloorKHz, panelOff, gPanelOffSave ? 1u : 0u);
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
             if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {
@@ -1119,12 +1123,12 @@ void governorThread(void *, wait_result_t) {
                 buildLevels(d);
                 if (!l.count) {snapshotDomain(d, true, false, (uint32_t)busy[d]); continue;}
                 w.preKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
-                cur[d] = sheng_cpufreq_effective_max_index(l.khz, l.count, d, policy.max_khz[d], effPolicyThermPct, gEFloorKHz);
+                cur[d] = sheng_cpufreq_effective_max_index(l.khz, l.count, d, policy.max_khz[d], effPolicyThermPct, effEFloorKHz);
                 setLevel(d, cur[d]);
                 ready[d] = true;
             }
             const unsigned nonTurboMax = l.count - 1;
-            const unsigned effMax = sheng_cpufreq_effective_max_index(l.khz, l.count, d, policy.max_khz[d], effPolicyThermPct, gEFloorKHz);
+            const unsigned effMax = sheng_cpufreq_effective_max_index(l.khz, l.count, d, policy.max_khz[d], effPolicyThermPct, effEFloorKHz);
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             unsigned want = effMax;
@@ -1165,9 +1169,9 @@ void governorThread(void *, wait_result_t) {
                     while (want < effMax && l.khz[want] * 2 < l.khz[effMax]) ++want;
                 }
             } else {
-                if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
-                    // Keep CPU0-2 (A510/E, which services default GIC SPIs) above 307 MHz to avoid 125 ms spinlock timeouts.
-                    while (want < effMax && l.khz[want] < gEFloorKHz) ++want;
+                if (effEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
+                    // Keep CPU0-2 (A510/E) above 307 MHz while display is on; drop to lut_min when panel_off && gPanelOffSave.
+                    while (want < effMax && l.khz[want] < effEFloorKHz) ++want;
                 }
                 // Desktop HID burst: lift A510 (independent VDD_APC0 rail) floor to ~75% effMax (~1.5 GHz)
                 // so synchronous XPC daemons (cfprefsd/lsd/tccd/runningboardd) do not stall ExtensionKit/UI clicks.
@@ -1201,19 +1205,19 @@ void governorThread(void *, wait_result_t) {
                     const uint32_t pct = thermalCapPercent(capSnap->cpu_mc[d], capSnap->over_any != 0);
                     if (pct < 100u) {
                         const uint64_t capKHz = (uint64_t)l.khz[nonTurboMax] * pct / 100ull;
-                        const unsigned minSafe = sheng_cpufreq_min_safe_index(l.khz, l.count, d, gEFloorKHz);
+                        const unsigned minSafe = sheng_cpufreq_min_safe_index(l.khz, l.count, d, effEFloorKHz);
                         if (want > nonTurboMax) want = nonTurboMax;
                         while (want > minSafe && l.khz[want] > capKHz) --want;
                     }
                 } else {
                     const uint32_t capKHz = sheng_thermal_domain_cap_khz(
-                        d, l.khz[nonTurboMax], gEFloorKHz, capSnap->cpu_mc[d], pHotMc,
+                        d, l.khz[nonTurboMax], effEFloorKHz, capSnap->cpu_mc[d], pHotMc,
                         effPressure, pLmhActive ? 1 : 0, gEShedEnabled ? 1 : 0, gMemThermalActive);
                     if (capKHz < l.khz[nonTurboMax]) {
                         if (want > nonTurboMax) want = nonTurboMax;
                         while (want > 0 && l.khz[want] > capKHz) --want;
-                        if (d == 0 && gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
-                            while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
+                        if (d == 0 && effEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
+                            while (want + 1 < l.count && l.khz[want] < effEFloorKHz) ++want;
                         }
                         if (effPressure >= 3u) thermalUrgent = true;
                     }
@@ -1221,12 +1225,12 @@ void governorThread(void *, wait_result_t) {
             }
             if (d == 0 && !gThermalLegacy && gEShedEnabled) {
                 const uint32_t d0Cap = sheng_d0_framing_cap_khz(
-                    l.khz[nonTurboMax], gEFloorKHz, 1, renderFraming ? 1 : 0,
+                    l.khz[nonTurboMax], effEFloorKHz, 1, renderFraming ? 1 : 0,
                     d1EffD2Busy, d2Clipped ? 1 : 0, d2SevereClip ? 1 : 0, pLmhActive ? 1 : 0, goldShedSt.active);
                 if (d0Cap < l.khz[nonTurboMax]) {
                     const uint32_t prevWant = want;
                     if (want > nonTurboMax) want = nonTurboMax;
-                    while (want > 0 && l.khz[want] > d0Cap && (!gEFloorKHz || l.khz[want - 1] >= gEFloorKHz)) --want;
+                    while (want > 0 && l.khz[want] > d0Cap && (!effEFloorKHz || l.khz[want - 1] >= effEFloorKHz)) --want;
                     if ((want < prevWant || (want < cur[d] && curKHz > d0Cap)) &&
                         (d2Clipped || d2SevereClip || pLmhActive))
                         thermalUrgent = true;
@@ -1498,6 +1502,10 @@ extern "C" void sheng_cpufreq_probe(void) {
     static const char kArgMemBcmGameCap[] CF_RO_CONST = "cpufreq-mem-bcm-game-cap";
     PE_parse_boot_argn(kArgMemBcmGameCap, &memBcmGameCapEn, sizeof(memBcmGameCapEn));
     gMemBcmGameCapEnabled = (memBcmGameCapEn != 0);
+    unsigned panelOffSave = 1;
+    static const char kArgPanelOffSave[] CF_RO_CONST = "cpufreq-panel-off-save";
+    PE_parse_boot_argn(kArgPanelOffSave, &panelOffSave, sizeof(panelOffSave));
+    gPanelOffSave = (panelOffSave != 0);
     PE_parse_boot_argn("cpufreq-frame-ms", &frameMs, sizeof(frameMs));
     gBoostMs = boostMs;
     PE_parse_boot_argn("cpufreq-frame-pct", &framePct, sizeof(framePct));

@@ -1140,31 +1140,43 @@ static int panelOffPolicyTest() {
     CHECK(field(lineFor(text, "version="), "panel_off") == 1);
     CHECK(field(lineFor(text, "version="), "touch_boost") == 0);
     CHECK(field(lineFor(text, "version="), "frame_floor") == 0);
-    // Governor poll relaxes to 50 ms idle while panel is off.
-    CHECK(wideField(lineFor(text, "version="), "interval_ns") == nsForRaw(rawForNs(50000000ull)));
-    // P domains drop all the way to 300 MHz (no 50% quiet floor), d0 keeps 768 MHz floor, L3 drops to 300 MHz.
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
+    // Wave E0-2: Governor poll relaxes to 200 ms idle while panel is off.
+    CHECK(wideField(lineFor(text, "version="), "interval_ns") == nsForRaw(rawForNs(200000000ull)));
+    // All domains including d0 drop to 300 MHz (no 768 MHz E-floor while panel is off), L3 drops to MIN (300 MHz).
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 300000);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 300000);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 300000);
     CHECK(field(lineFor(text, "l3 "), "vote_khz") == 300000);
 
-    // High load with panel off: turbo off, MemBCM capped at Tier 1 (ACV=0).
+    // High load with panel off: turbo off, d1 capped <= 1.4 GHz, d2 capped <= 1.5 GHz, L3 stays MIN (300 MHz), MemBCM Tier 0.
     gBusySchedule = {{950, 950, 950, 950, 950, 950, 950, 950}};
     gSleepCalls = 0;
     try { governorThread(nullptr, 0); CHECK(false); }
     catch (const StopSampler &) {}
     text = snapshot();
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") <= SHENG_CPUFREQ_PANEL_OFF_D1_MAX_KHZ);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") <= SHENG_CPUFREQ_PANEL_OFF_D2_MAX_KHZ);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
-    CHECK(gMemBcm.tier <= 1 && gMemBcm.acvVote == 0);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 300000);
+    CHECK(gMemBcm.tier == 0 && gMemBcm.acvVote == 0);
 
-    // Panel turns back on -> normal 16 ms idle poll resumes.
+    // Verify kill-switch (cpufreq-panel-off-save=0) restores legacy panel_off policy (50 ms, d0 768 MHz, Tier <= 1).
+    const auto pLegacyOff = sheng_cpufreq_compute_policy_ex(SHENG_PM_AUTO, 1, 0, 70, 80, 85, 0);
+    CHECK(pLegacyOff.max_khz[1] == 0 && pLegacyOff.max_khz[2] == 0);
+    CHECK(pLegacyOff.l3_mode == SHENG_CPUFREQ_L3_ADAPTIVE && pLegacyOff.mem_bcm_max_tier == 1);
+    CHECK(pLegacyOff.poll_active_ms == 32 && pLegacyOff.poll_idle_ms == 50);
+    CHECK(sheng_cpufreq_effective_e_floor_khz(768000, 1, 0) == 768000);
+    CHECK(sheng_cpufreq_effective_e_floor_khz(768000, 1, 1) == 0);
+
+    // Panel turns back on -> normal 16 ms idle poll and d0 768 MHz floor resume after downHoldNs (64 ms).
     native_legacy_panel_off = 0;
-    gBusySchedule = {{0, 0, 0, 0, 0, 0, 0, 0}};
+    gBusySchedule.assign(6, {0, 0, 0, 0, 0, 0, 0, 0});
     gSleepCalls = 0;
     try { governorThread(nullptr, 0); CHECK(false); }
     catch (const StopSampler &) {}
     text = snapshot();
     CHECK(field(lineFor(text, "version="), "panel_off") == 0);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
     CHECK(wideField(lineFor(text, "version="), "interval_ns") == nsForRaw(rawForNs(16000000ull)));
 
     gMemBcm = {};
@@ -2215,11 +2227,11 @@ static int d0HidBoostTest() {
     r = runIdleWithClick(true, 10, 4);
     CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 768000);
 
-    // 5. Panel-off: no boost at all, d0 stays 768 MHz.
+    // 5. Panel-off: no boost at all, d0 drops to 307.2 MHz (Wave E0-2 panel-off E-floor release).
     setup();
     native_legacy_panel_off = 1;
     r = runIdleWithClick(true, 10, 4);
-    CHECK(r[0] == 768000 && r[3] == 0u && r[1] == 768000);
+    CHECK(r[0] == 307200 && r[3] == 0u && r[1] == 307200);
 
     // 6. Thermal pressure level >= 1: d0 HID boost suppressed (stays 768 MHz).
     setup();

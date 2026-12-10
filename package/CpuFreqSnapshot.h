@@ -30,6 +30,8 @@ enum {
     SHENG_CPUFREQ_L3_MAX = 2u,
     SHENG_CPUFREQ_LPM_D1_MAX_KHZ = 1600000u,
     SHENG_CPUFREQ_LPM_D2_MAX_KHZ = 1800000u,
+    SHENG_CPUFREQ_PANEL_OFF_D1_MAX_KHZ = 1400000u,
+    SHENG_CPUFREQ_PANEL_OFF_D2_MAX_KHZ = 1500000u,
     SHENG_CPUFREQ_LPM_HID_MAX_MS = 200u,
     SHENG_CPUFREQ_LPM_HID_PCT = 60u
 };
@@ -55,13 +57,28 @@ static inline uint8_t sheng_cpufreq_u8_min(uint8_t a, uint8_t b)
     return a < b ? a : b;
 }
 
-static inline sheng_cpufreq_policy sheng_cpufreq_compute_policy(
+static inline uint32_t sheng_cpufreq_u32_cap(uint32_t cur, uint32_t cap)
+{
+    if (cap == 0u) return cur;
+    return (cur == 0u || cap < cur) ? cap : cur;
+}
+
+static inline uint32_t sheng_cpufreq_effective_e_floor_khz(
+    uint32_t base_e_floor_khz,
+    uint32_t panel_off,
+    uint32_t panel_off_save)
+{
+    return (panel_off && panel_off_save) ? 0u : base_e_floor_khz;
+}
+
+static inline sheng_cpufreq_policy sheng_cpufreq_compute_policy_ex(
     uint32_t power_mode,
     uint32_t panel_off,
     uint32_t thermal_level,
     uint32_t base_frame_e,
     uint32_t base_frame_p,
-    uint32_t base_frame_prime)
+    uint32_t base_frame_prime,
+    uint32_t panel_off_save)
 {
     sheng_cpufreq_policy p;
     p.max_khz[0] = 0u;
@@ -99,10 +116,19 @@ static inline sheng_cpufreq_policy sheng_cpufreq_compute_policy(
         p.hid_boost_mode = SHENG_CPUFREQ_HID_NONE;
         p.allow_framing = 0u;
         p.allow_quiet_floor = 0u;
-        p.l3_mode = sheng_cpufreq_u8_min(p.l3_mode, SHENG_CPUFREQ_L3_ADAPTIVE);
-        p.mem_bcm_max_tier = sheng_cpufreq_u8_min(p.mem_bcm_max_tier, 1u);
-        p.poll_active_ms = 32u;
-        p.poll_idle_ms = 50u;
+        if (panel_off_save) {
+            p.max_khz[1] = sheng_cpufreq_u32_cap(p.max_khz[1], SHENG_CPUFREQ_PANEL_OFF_D1_MAX_KHZ);
+            p.max_khz[2] = sheng_cpufreq_u32_cap(p.max_khz[2], SHENG_CPUFREQ_PANEL_OFF_D2_MAX_KHZ);
+            p.l3_mode = SHENG_CPUFREQ_L3_MIN;
+            p.mem_bcm_max_tier = 0u;
+            p.poll_active_ms = 64u;
+            p.poll_idle_ms = 200u;
+        } else {
+            p.l3_mode = sheng_cpufreq_u8_min(p.l3_mode, SHENG_CPUFREQ_L3_ADAPTIVE);
+            p.mem_bcm_max_tier = sheng_cpufreq_u8_min(p.mem_bcm_max_tier, 1u);
+            p.poll_active_ms = 32u;
+            p.poll_idle_ms = 50u;
+        }
     }
 
     if (thermal_level >= 1u) {
@@ -132,6 +158,19 @@ static inline sheng_cpufreq_policy sheng_cpufreq_compute_policy(
     }
 
     return p;
+}
+
+static inline sheng_cpufreq_policy sheng_cpufreq_compute_policy(
+    uint32_t power_mode,
+    uint32_t panel_off,
+    uint32_t thermal_level,
+    uint32_t base_frame_e,
+    uint32_t base_frame_p,
+    uint32_t base_frame_prime)
+{
+    return sheng_cpufreq_compute_policy_ex(
+        power_mode, panel_off, thermal_level,
+        base_frame_e, base_frame_p, base_frame_prime, 1u);
 }
 
 /* Lowest safe OPP index for domain d during sleep quiesce or ceiling enforcement, respecting d0 E-floor. */
