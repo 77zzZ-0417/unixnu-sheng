@@ -2699,10 +2699,14 @@ void gmuPrerequisites(const gpb_result &r) {
         memcpy(&version, gCmdDb, 4);
         memcpy(&magic, gCmdDb + 4, 4);
         if (ShengGmuCommandDbInputs && ShengGmuBuildStartup) {
+            static const char kArgGpuAcd[] GP_RO_CONST = "gpu-acd";
             gVoteInputs = {};
             gVoteInputs.chip_id = 0x43050a01;   // a6xx_catalog.c A740 chip_ids, the ID ShengGmuVotes is pinned to
             parse = ShengGmuCommandDbInputs(gCmdDb, kCmdDbBytes, version, &gVoteInputs);
-            if (parse == ShengGmuDbSuccess) build = ShengGmuBuildStartup(&gVoteInputs, &gStartup);
+            if (parse == ShengGmuDbSuccess) {
+                gVoteInputs.enable_acd = bootArg(kArgGpuAcd, 0) != 0 ? 1u : 0u;
+                build = ShengGmuBuildStartup(&gVoteInputs, &gStartup);
+            }
         } else parse = 8;
     }
     // GMU state words, only with the GMU clock and the GPUCC AHB clock already running (nothing here enables them).
