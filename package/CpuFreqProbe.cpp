@@ -85,6 +85,7 @@ extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
+extern void sheng_wifi_awdl_panel_power(int on) __attribute__((weak_import));
 extern int sheng_edge_prime_cpu __attribute__((weak_import));
 bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
 uint32_t sheng_sched_cpu_running_role(int cpuid) __attribute__((weak_import));
@@ -287,6 +288,7 @@ bool gHidBoost = true;
 bool gD0HidBoost = true;
 bool gGameKneeEnabled = true;
 bool gPanelOffSave = true;
+uint32_t gLastAwdlPanelOff = 0u;
 bool gAntiLmhEnabled = true;
 bool gMemBcmGameCapEnabled = true;
 bool gBoostEnabled;
@@ -1325,6 +1327,10 @@ void governorThread(void *, wait_result_t) {
         snapshotL3();
         snapshotMemBcm();
         IOLockUnlock(gLock);
+        if (panelOff != gLastAwdlPanelOff) {
+            gLastAwdlPanelOff = panelOff;
+            if (&sheng_wifi_awdl_panel_power) sheng_wifi_awdl_panel_power(panelOff ? 0 : 1);
+        }
         if (wantRecMask != curRecMask && &sched_perfcontrol_update_recommended_cores && armInitDone) {
             sched_perfcontrol_update_recommended_cores(wantRecMask);
             curRecMask = wantRecMask;
@@ -1506,6 +1512,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     static const char kArgPanelOffSave[] CF_RO_CONST = "cpufreq-panel-off-save";
     PE_parse_boot_argn(kArgPanelOffSave, &panelOffSave, sizeof(panelOffSave));
     gPanelOffSave = (panelOffSave != 0);
+    gLastAwdlPanelOff = 0u;
     PE_parse_boot_argn("cpufreq-frame-ms", &frameMs, sizeof(frameMs));
     gBoostMs = boostMs;
     PE_parse_boot_argn("cpufreq-frame-pct", &framePct, sizeof(framePct));

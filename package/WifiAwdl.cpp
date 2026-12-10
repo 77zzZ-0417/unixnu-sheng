@@ -64,6 +64,7 @@ static_assert(sizeof(apple80211req_awdl) == 40 && __builtin_offsetof(apple80211r
 
 IOLock *gAwdlLock;
 bool gAwdlStarted;
+bool gAwdlPanelOffPause = true;
 sheng_awdl_ioctl_state *gAwdlState;
 // IPv6 neighbours on awdl0 (see struct sheng_awdl_nodes). gAwdlNodeLock may be taken while gAwdlLock is held
 // (POST_PRESENCE_DONE), never the other way round, and no driver call or KPI runs under it.
@@ -527,10 +528,23 @@ extern "C" void sheng_wifi_awdl_radio_power(int on) {
   }
 }
 
+extern "C" void sheng_wifi_awdl_panel_power(int on) {
+  if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
+  if (!on && !gAwdlPanelOffPause) return;
+  IOLockLock(gAwdlLock);
+  sheng_awdl_handle_panel_power(gAwdlState, &kAwdlOps, on);
+  const uint8_t sync = gAwdlState->sync_enabled;
+  IOLockUnlock(gAwdlLock);
+  awdlLog(6, "wifi-awdl: panel %s (sync=%u)", on ? "on" : "off", sync);
+}
+
 extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
   unsigned enabled = 0;
   if (!PE_parse_boot_argn("awdl", &enabled, sizeof enabled) || enabled != 1) return;
   if (gAwdlStarted || !primary_mac) return;
+  unsigned panelOffPause = 1;
+  PE_parse_boot_argn("awdl-panel-off-pause", &panelOffPause, sizeof panelOffPause);
+  gAwdlPanelOffPause = (panelOffPause != 0);
 
   gAwdlLock = IOLockAlloc();
   if (!gAwdlLock) {
@@ -590,5 +604,6 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
 extern "C" void sheng_wifi_awdl_start(const uint8_t *) {}
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {}
 extern "C" void sheng_wifi_awdl_radio_power(int) {}
+extern "C" void sheng_wifi_awdl_panel_power(int) {}
 
 #endif

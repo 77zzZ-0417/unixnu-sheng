@@ -452,6 +452,7 @@ struct sheng_awdl_ioctl_state {
   uint8_t power_on;
   uint8_t power_before_sleep;
   uint8_t sleeping;
+  uint8_t panel_paused;
   uint8_t sync_enabled;
   uint8_t sync_requested;
   uint8_t btle_state;
@@ -1201,7 +1202,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
 }
 
 static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st) {
-  if (!st->power_on || st->sleeping || st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) {
+  if (!st->power_on || st->sleeping || st->panel_paused || st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) {
     return 0;
   }
   /* Explicit AWDL transfer/service demand always activates awdl0. */
@@ -1253,6 +1254,16 @@ static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
     uint32_t avail = 1u;
     ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
   }
+  sheng_awdl_sync_hardware(st, ops);
+}
+
+static inline void sheng_awdl_handle_panel_power(struct sheng_awdl_ioctl_state *st,
+                                                 const struct sheng_awdl_ops *ops,
+                                                 int on) {
+  if (!st || !ops) return;
+  const uint8_t want_paused = on ? 0u : 1u;
+  if (st->panel_paused == want_paused) return;
+  st->panel_paused = want_paused;
   sheng_awdl_sync_hardware(st, ops);
 }
 

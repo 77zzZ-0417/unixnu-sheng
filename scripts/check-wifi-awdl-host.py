@@ -815,6 +815,29 @@ int main() {
   sheng_awdl_handle_radio_power(&st, &ops, 1);
   CHECK(st.power_on == 1u && st.sleeping == 0u);
 
+  // 10c. Wave E0-3 panel_off AWDL pause: pauses hardware ROC/sync while panel is dark without
+  //      clearing userspace power_on/sync_requested, and restores sync immediately on panel-on.
+  memcpy(buf, sync_on, sizeof(sync_on));
+  len = sizeof(sync_on); val = 1;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_ENABLED, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(st.sync_enabled == 1u && drv.link_up == 1 && st.panel_paused == 0u);
+  sheng_awdl_handle_panel_power(&st, &ops, 0);
+  CHECK(st.panel_paused == 1u && st.power_on == 1u && st.sync_requested == 1u);
+  CHECK(st.sync_enabled == 0u && drv.link_up == 0);
+  // Idempotent repeat panel-off must not re-enable.
+  sheng_awdl_handle_panel_power(&st, &ops, 0);
+  CHECK(st.sync_enabled == 0u && drv.link_up == 0);
+  // Panel-on restores hardware sync seamlessly.
+  sheng_awdl_handle_panel_power(&st, &ops, 1);
+  CHECK(st.panel_paused == 0u && st.sync_enabled == 1u && drv.link_up == 1);
+  // While system is sleeping, panel-on must NOT re-enable AWDL until system wake.
+  sheng_awdl_handle_sleep(&st, &ops);
+  sheng_awdl_handle_panel_power(&st, &ops, 0);
+  sheng_awdl_handle_panel_power(&st, &ops, 1);
+  CHECK(st.sleeping == 1u && st.sync_enabled == 0u && drv.link_up == 0);
+  sheng_awdl_handle_wake(&st, &ops);
+  CHECK(st.sleeping == 0u && st.power_on == 1u && st.panel_paused == 0u);
+
   // 11. IO80211 IOUC event pipe ring layout, wraparound 'P' padding, consumer roundtrip, and bounds hardening.
   static_assert(sizeof(sheng_awdl_iouc_event_meta) == 0x30u, "IOUC event metadata must be 48 bytes");
   static_assert(offsetof(sheng_awdl_iouc_event_meta, state) == 0x00u, "state offset");

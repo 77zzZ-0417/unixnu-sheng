@@ -107,6 +107,20 @@ volatile uint32_t armcpu_cpu_init_completed = 1;
 static std::atomic<uint32_t> gRecCoreCalls{0};
 static std::atomic<uint32_t> gLastRecCoreMask{SHENG_CPU_MASK_ALL};
 static std::atomic<bool> gRecCoreSawLockHeld{false};
+static std::atomic<uint32_t> gAwdlPanelCalls{0};
+static std::atomic<int> gLastAwdlPanelOn{-1};
+static std::atomic<bool> gAwdlPanelSawLockHeld{false};
+void sheng_wifi_awdl_panel_power(int on) {
+    if (gLock) {
+        if (!gLock->mutex.try_lock()) {
+            gAwdlPanelSawLockHeld.store(true, std::memory_order_relaxed);
+        } else {
+            gLock->mutex.unlock();
+        }
+    }
+    gLastAwdlPanelOn.store(on, std::memory_order_relaxed);
+    gAwdlPanelCalls.fetch_add(1u, std::memory_order_relaxed);
+}
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) {
     if (gLock) {
         if (!gLock->mutex.try_lock()) {
@@ -393,6 +407,9 @@ static void cleanup() {
     gRecCoreCalls.store(0u, std::memory_order_relaxed);
     gLastRecCoreMask.store(SHENG_CPU_MASK_ALL, std::memory_order_relaxed);
     gRecCoreSawLockHeld.store(false, std::memory_order_relaxed);
+    gAwdlPanelCalls.store(0u, std::memory_order_relaxed);
+    gLastAwdlPanelOn.store(-1, std::memory_order_relaxed);
+    gAwdlPanelSawLockHeld.store(false, std::memory_order_relaxed);
     sheng_thermal_pressure_level = 0;
     sheng_power_mode = 0;
     native_legacy_panel_off = 0;
@@ -1138,6 +1155,7 @@ static int panelOffPolicyTest() {
     gOnSleepStep = nullptr;
     std::string text = snapshot();
     CHECK(field(lineFor(text, "version="), "panel_off") == 1);
+    CHECK(gAwdlPanelCalls.load() == 1u && gLastAwdlPanelOn.load() == 0 && !gAwdlPanelSawLockHeld.load());
     CHECK(field(lineFor(text, "version="), "touch_boost") == 0);
     CHECK(field(lineFor(text, "version="), "frame_floor") == 0);
     // Wave E0-2: Governor poll relaxes to 200 ms idle while panel is off.
@@ -1176,6 +1194,7 @@ static int panelOffPolicyTest() {
     catch (const StopSampler &) {}
     text = snapshot();
     CHECK(field(lineFor(text, "version="), "panel_off") == 0);
+    CHECK(gAwdlPanelCalls.load() == 2u && gLastAwdlPanelOn.load() == 1 && !gAwdlPanelSawLockHeld.load());
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
     CHECK(wideField(lineFor(text, "version="), "interval_ns") == nsForRaw(rawForNs(16000000ull)));
 
