@@ -33,8 +33,13 @@ enum {
     SHENG_CPUFREQ_PANEL_OFF_D1_MAX_KHZ = 1400000u,
     SHENG_CPUFREQ_PANEL_OFF_D2_MAX_KHZ = 1500000u,
     SHENG_CPUFREQ_LPM_HID_MAX_MS = 200u,
-    SHENG_CPUFREQ_LPM_HID_PCT = 60u
+    SHENG_CPUFREQ_LPM_HID_PCT = 60u,
+    SHENG_CPUFREQ_PANEL_PARK_OFF = 0u,
+    SHENG_CPUFREQ_PANEL_PARK_ECORES = 1u,
+    SHENG_CPUFREQ_PANEL_PARK_BOOT = 2u,
+    SHENG_CPUFREQ_PANEL_PARK_MAX = 2u
 };
+#define SHENG_CPUFREQ_PANEL_PARK_HOLD_NS UINT64_C(1000000000)
 
 /* Effective governor policy computed purely from (power_mode, panel_off, thermal_level) and boot defaults. */
 typedef struct {
@@ -232,8 +237,9 @@ static inline unsigned sheng_cpufreq_l3_target_index(
 }
 
 /* Extended L3 target with bright-screen idle scaling (cpufreq-idle-l3-save=1):
- * holds top L3 during HID boost, framing, active GPU load (>= 50 pm), CPU load (>= 300 pm),
- * or before the 200 ms idle quiet hold completes; steps down on truly quiet bright desktops. */
+ * holds top L3 during HID boost, framing, active GPU load (>= 50 pm), heavy CPU load (>= 500 pm),
+ * or before the 200 ms idle quiet hold completes; steps down on truly quiet bright desktops while
+ * allowing single-window peripheral SPI bursts (300..499 pm, gated by sheng_cpufreq_l3_idle_step). */
 static inline unsigned sheng_cpufreq_l3_target_index_ex(
     unsigned l3_count,
     uint8_t l3_mode,
@@ -250,11 +256,76 @@ static inline unsigned sheng_cpufreq_l3_target_index_ex(
         return sheng_cpufreq_l3_target_index(l3_count, l3_mode, max_busy_pm, framing);
     }
     if (!idle_l3_save || !idle_quiet || boost || framing ||
-        gpu_busy_pm >= 50u || max_busy_pm >= 300u) {
+        gpu_busy_pm >= 50u || max_busy_pm >= 500u) {
         return top;
     }
     if (max_busy_pm < 150u && gpu_busy_pm < 30u) return 0u;
     return top / 3u;
+}
+
+typedef struct {
+    uint64_t quiet_ns;
+    uint8_t  burst_count;
+} sheng_cpufreq_l3_idle_state;
+
+/* 2-window SPI-burst filter for bright-screen L3 idle quiet tracking:
+ * immediate reset on panel_off, non-AUTO mode, HID boost, framing, active GPU render,
+ * gpu_busy_pm >= 50, max_busy_pm >= 500, or sum_busy_pm >= 600.
+ * Tolerates a single-window peripheral SPI burst (300 <= max_busy_pm < 500 && sum_busy_pm < 600)
+ * without resetting quiet_ns; 2 consecutive burst windows reset quiet_ns to 0. */
+static inline int sheng_cpufreq_l3_idle_step(
+    sheng_cpufreq_l3_idle_state *st,
+    uint64_t dt_ns,
+    uint32_t panel_off,
+    uint32_t power_mode,
+    int boost,
+    int framing,
+    int has_gpu_render,
+    uint32_t gpu_busy_pm,
+    uint32_t max_busy_pm,
+    uint32_t sum_busy_pm)
+{
+    if (!st) return 0;
+    if (panel_off || power_mode != SHENG_CPUFREQ_PM_AUTO || boost || framing ||
+        has_gpu_render || gpu_busy_pm >= 50u || max_busy_pm >= 500u || sum_busy_pm >= 600u) {
+        st->quiet_ns = 0ull;
+        st->burst_count = 0u;
+        return 0;
+    }
+    if (max_busy_pm >= 300u) {
+        if (st->burst_count == 0u) {
+            st->burst_count = 1u;
+            return st->quiet_ns >= 200000000ull ? 1 : 0;
+        }
+        st->quiet_ns = 0ull;
+        st->burst_count = 0u;
+        return 0;
+    }
+    st->burst_count = 0u;
+    if (st->quiet_ns < 200000000ull) {
+        st->quiet_ns += dt_ns;
+    }
+    return st->quiet_ns >= 200000000ull ? 1 : 0;
+}
+
+/* Desired scheduler recommended-core mask during panel_off=1 (1.0 s debounce, instant 0 ms restore on wake). */
+static inline uint32_t sheng_cpufreq_panel_off_rec_mask(
+    uint32_t park_mode,
+    uint32_t panel_off,
+    uint64_t panel_off_quiet_ns,
+    int sleeping,
+    int sched_ready)
+{
+    if (park_mode == SHENG_CPUFREQ_PANEL_PARK_OFF || !panel_off || sleeping || !sched_ready) {
+        return 0xffu;
+    }
+    if (panel_off_quiet_ns < SHENG_CPUFREQ_PANEL_PARK_HOLD_NS) {
+        return 0xffu;
+    }
+    if (park_mode == SHENG_CPUFREQ_PANEL_PARK_ECORES) {
+        return 0x07u;
+    }
+    return 0x01u;
 }
 
 // Versioned, fixed-width copy of the EPSS frequency LUT. Rows contain the exact
@@ -288,6 +359,7 @@ extern "C" {
 size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity);
 // Copies only the cached LUT under the sampler lock. Returns 0 for a short buffer.
 size_t sheng_cpufreq_lut_snapshot_copy(void *out, size_t capacity);
+int sheng_cpufreq_panel_off_park_control(int set, int value);
 #ifdef __cplusplus
 }
 #endif

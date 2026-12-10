@@ -121,6 +121,18 @@ void sheng_wifi_awdl_panel_power(int on) {
     gLastAwdlPanelOn.store(on, std::memory_order_relaxed);
     gAwdlPanelCalls.fetch_add(1u, std::memory_order_relaxed);
 }
+static std::atomic<uint32_t> gPsciParkedCalls{0};
+static std::atomic<uint32_t> gLastPsciParkedMask{0};
+static std::atomic<bool> gPsciParkedSawLockHeld{false};
+static std::atomic<uint32_t> gSpiParkCalls{0};
+static std::atomic<int> gLastSpiParkState{0};
+static std::atomic<bool> gSpiParkSawLockHeld{false};
+static std::vector<std::string> gParkEvents;
+static void recordParkEvent(const char *tag, uint32_t val, bool hex) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, hex ? "%s:0x%x" : "%s:%u", tag, val);
+    gParkEvents.emplace_back(buf);
+}
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) {
     if (gLock) {
         if (!gLock->mutex.try_lock()) {
@@ -131,6 +143,32 @@ void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) {
     }
     gLastRecCoreMask.store(recommended_cores, std::memory_order_relaxed);
     gRecCoreCalls.fetch_add(1u, std::memory_order_relaxed);
+    recordParkEvent("rec", recommended_cores, true);
+}
+void armcpu_psci_set_parked_mask(uint32_t mask) {
+    if (gLock) {
+        if (!gLock->mutex.try_lock()) {
+            gPsciParkedSawLockHeld.store(true, std::memory_order_relaxed);
+        } else {
+            gLock->mutex.unlock();
+        }
+    }
+    gLastPsciParkedMask.store(mask, std::memory_order_relaxed);
+    gPsciParkedCalls.fetch_add(1u, std::memory_order_relaxed);
+    recordParkEvent("psci", mask, true);
+}
+int armcpu_spi_park_to_boot(int park) {
+    if (gLock) {
+        if (!gLock->mutex.try_lock()) {
+            gSpiParkSawLockHeld.store(true, std::memory_order_relaxed);
+        } else {
+            gLock->mutex.unlock();
+        }
+    }
+    gLastSpiParkState.store(park ? 1 : 0, std::memory_order_relaxed);
+    gSpiParkCalls.fetch_add(1u, std::memory_order_relaxed);
+    recordParkEvent("spi", park ? 1u : 0u, false);
+    return 0;
 }
 }
 static int gGoldShedBootArg = -1;
@@ -139,6 +177,7 @@ static int gD0HidBoostBootArg = -1;
 static int gGameKneeBootArg = -1;
 static int gAntiLmhBootArg = -1;
 static int gIdleL3SaveBootArg = -1;
+static int gPanelOffParkBootArg = -1;
 
 static uint64_t gThermalSampleNsOverride = 0;
 static uint32_t gThermalPeriodMs = 100;
@@ -226,6 +265,12 @@ extern "C" int PE_parse_boot_argn(const char *name, void *out, int size) {
     if (std::strcmp(name, "cpufreq-idle-l3-save") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
         if (gIdleL3SaveBootArg < 0) return 0;
         const uint32_t v = static_cast<uint32_t>(gIdleL3SaveBootArg);
+        std::memcpy(out, &v, sizeof v);
+        return 1;
+    }
+    if (std::strcmp(name, "cpufreq-panel-off-park") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
+        if (gPanelOffParkBootArg < 0) return 0;
+        const uint32_t v = static_cast<uint32_t>(gPanelOffParkBootArg);
         std::memcpy(out, &v, sizeof v);
         return 1;
     }
@@ -411,6 +456,7 @@ static void cleanup() {
     gGameKneeBootArg = -1;
     gAntiLmhBootArg = -1;
     gIdleL3SaveBootArg = -1;
+    gPanelOffParkBootArg = -1;
     armcpu_cpu_init_completed = 1;
     gRecCoreCalls.store(0u, std::memory_order_relaxed);
     gLastRecCoreMask.store(SHENG_CPU_MASK_ALL, std::memory_order_relaxed);
@@ -418,6 +464,13 @@ static void cleanup() {
     gAwdlPanelCalls.store(0u, std::memory_order_relaxed);
     gLastAwdlPanelOn.store(-1, std::memory_order_relaxed);
     gAwdlPanelSawLockHeld.store(false, std::memory_order_relaxed);
+    gPsciParkedCalls.store(0u, std::memory_order_relaxed);
+    gLastPsciParkedMask.store(0u, std::memory_order_relaxed);
+    gPsciParkedSawLockHeld.store(false, std::memory_order_relaxed);
+    gSpiParkCalls.store(0u, std::memory_order_relaxed);
+    gLastSpiParkState.store(0, std::memory_order_relaxed);
+    gSpiParkSawLockHeld.store(false, std::memory_order_relaxed);
+    gParkEvents.clear();
     sheng_thermal_pressure_level = 0;
     sheng_power_mode = 0;
     native_legacy_panel_off = 0;
@@ -2499,9 +2552,9 @@ static int brightIdleL3Test() {
     gOnSleepStep = nullptr;
     CHECK(afterTouchL3 == 1708800);
 
-    // 3. Light background burst (20% CPU, gpu_busy=0) settles at intermediate step (>300 MHz, <1708.8 MHz).
+    // 3. Light single-core background load (20% on 1 core, sum=410 < 600, gpu_busy=0) settles at intermediate step (>300 MHz, <1708.8 MHz).
     setup(-1);
-    text = runN({200, 200, 200, 200, 200, 200, 200, 200}, 24);
+    text = runN({200, 30, 30, 30, 30, 30, 30, 30}, 24);
     const uint32_t midL3 = field(lineFor(text, "l3 "), "vote_khz");
     CHECK(midL3 > 300000 && midL3 < 1708800);
 
@@ -2521,6 +2574,155 @@ static int brightIdleL3Test() {
     setup(0);
     text = runN({50, 50, 50, 50, 50, 50, 50, 50}, 24);
     CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
+
+
+    // 7. Periodic single-window peripheral SPI burst on cpu3 (350 pm, sum=490 < 600) every 8 windows:
+    //    does NOT reset quiet_ns and NEVER jumps L3 back to 1708.8 MHz.
+    setup(-1);
+    gBusySchedule.clear();
+    for (unsigned step = 0; step < 36; ++step) {
+        if (step % 8 == 5) gBusySchedule.push_back({20, 20, 20, 350, 20, 20, 20, 20});
+        else gBusySchedule.push_back({30, 30, 30, 30, 30, 30, 30, 30});
+    }
+    gSleepCalls = 0;
+    uint32_t peakL3AfterQuiet = 0;
+    gOnSleepStep = [&](size_t step) {
+        if (step >= 20 && gL3.votedKHz > peakL3AfterQuiet) peakL3AfterQuiet = gL3.votedKHz;
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    gOnSleepStep = nullptr;
+    CHECK(peakL3AfterQuiet > 0 && peakL3AfterQuiet < 1708800);
+    CHECK(field(lineFor(snapshot(), "l3 "), "vote_khz") == 300000);
+
+    // 8. Two consecutive 350 pm windows immediately reset quiet_ns and snap L3 back to 1708.8 MHz.
+    gBusySchedule = {
+        {20, 20, 20, 350, 20, 20, 20, 20},
+        {20, 20, 20, 350, 20, 20, 20, 20},
+    };
+    gSleepCalls = 0;
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    CHECK(field(lineFor(snapshot(), "l3 "), "vote_khz") == 1708800);
+
+    // 9. Multi-core load (sum_busy_pm >= 600, e.g. 8x200=1600) or single-core >= 500 pm breaks out immediately.
+    setup(-1);
+    text = runN({200, 200, 200, 200, 200, 200, 200, 200}, 24);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
+    setup(-1);
+    text = runN({50, 50, 50, 50, 50, 50, 50, 50}, 24);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 300000);
+    text = runN({10, 10, 10, 500, 10, 10, 10, 10}, 1);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    gHostPrimeRole.store(3u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 450u;
+    cleanup();
+    return 0;
+}
+
+static int panelOffParkTest() {
+    // Pure helper checks: 1.0 s debounce, modes 0/1/2, instant wake/sleep/unready restore.
+    CHECK(sheng_cpufreq_panel_off_rec_mask(0, 1, 2000000000ull, 0, 1) == 0xffu);
+    CHECK(sheng_cpufreq_panel_off_rec_mask(1, 0, 2000000000ull, 0, 1) == 0xffu);
+    CHECK(sheng_cpufreq_panel_off_rec_mask(1, 1, 999999999ull, 0, 1) == 0xffu);
+    CHECK(sheng_cpufreq_panel_off_rec_mask(1, 1, 1000000000ull, 0, 1) == 0x07u);
+    CHECK(sheng_cpufreq_panel_off_rec_mask(2, 1, 1000000000ull, 0, 1) == 0x01u);
+    CHECK(sheng_cpufreq_panel_off_rec_mask(2, 1, 2000000000ull, 1, 1) == 0xffu);
+    CHECK(sheng_cpufreq_panel_off_rec_mask(2, 1, 2000000000ull, 0, 0) == 0xffu);
+
+    auto setup = [&](int parkArg) {
+        cleanup();
+        initSm8550Windows();
+        gPanelOffParkBootArg = parkArg;
+        configure(4, 0, 0, 1, 95, 88);
+        sheng_power_mode = SHENG_PM_AUTO;
+        native_legacy_panel_off = 1;
+        sheng_thermal_pressure_level = 0;
+        sheng_system_sleeping = 0;
+        gHostGpuRenderActive.store(false, std::memory_order_relaxed);
+        gHostPrimeRole.store(2u, std::memory_order_relaxed);
+        sheng_gpu_busy_pm = 0u;
+        gIncrementSubmitOnSleep = false;
+        sheng_cpufreq_probe();
+    };
+
+    // 1. Default boot (park=1): 4 x 200 ms = 800 ms stays unparked; 5th window (1000 ms) parks in strict order:
+    //    spi:1 -> rec:0x7 -> psci:0xf8.
+    //    Runtime switch 1 -> 2 narrows: rec:0x1 -> psci:0xfe.
+    //    Runtime switch 2 -> 1 widens: psci:0xf8 -> rec:0x7 (PSCI cleared before returning CPU 1-2 to scheduler!).
+    //    Wake (panel_off=0) unparks in 0 ms: psci:0x0 -> rec:0xff -> spi:0.
+    setup(-1);
+    CHECK(sheng_cpufreq_panel_off_park_control(0, 0) == 1);
+    CHECK(sheng_cpufreq_panel_off_park_control(1, 3) == -2);
+    CHECK(sheng_cpufreq_panel_off_park_control(1, -1) == -2);
+    gBusySchedule.assign(10, {10, 10, 10, 10, 10, 10, 10, 10});
+    gSleepCalls = 0;
+    size_t eventsBeforePark = 0;
+    std::vector<std::string> evPark1, evNarrow2, evWiden1, evWake;
+    gOnSleepStep = [&](size_t step) {
+        if (step == 4) {
+            // After 4 x 200 ms = 800 ms (< 1000 ms), must still be unparked.
+            eventsBeforePark = gParkEvents.size();
+        } else if (step == 6) {
+            evPark1 = gParkEvents;
+            gParkEvents.clear();
+            CHECK(sheng_cpufreq_panel_off_park_control(1, 2) == 0);
+        } else if (step == 7) {
+            evNarrow2 = gParkEvents;
+            gParkEvents.clear();
+            CHECK(sheng_cpufreq_panel_off_park_control(1, 1) == 0);
+        } else if (step == 8) {
+            evWiden1 = gParkEvents;
+            gParkEvents.clear();
+            native_legacy_panel_off = 0;
+        }
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    gOnSleepStep = nullptr;
+    evWake = gParkEvents;
+    CHECK(eventsBeforePark == 0u);
+    CHECK(evPark1 == (std::vector<std::string>{"spi:1", "rec:0x7", "psci:0xf8"}));
+    CHECK(evNarrow2 == (std::vector<std::string>{"rec:0x1", "psci:0xfe"}));
+    CHECK(evWiden1 == (std::vector<std::string>{"psci:0xf8", "rec:0x7"}));
+    CHECK(evWake == (std::vector<std::string>{"psci:0x0", "rec:0xff", "spi:0"}));
+    CHECK(!gRecCoreSawLockHeld.load() && !gPsciParkedSawLockHeld.load() && !gSpiParkSawLockHeld.load());
+    CHECK(lineFor(snapshot(), "version=").find("rec_mask=0xff panel_park=1") != std::string::npos);
+
+    // 2. System sleep while parked: quiesceForSleep() clears PSCI & restores rec_mask=0xff but skips spi:0;
+    //    post-sleep awake tick restores spi:0 once panel_off=0.
+    setup(2);
+    gBusySchedule.assign(9, {10, 10, 10, 10, 10, 10, 10, 10});
+    gSleepCalls = 0;
+    std::vector<std::string> evSleepQuiesce, evPostSleepWake;
+    gOnSleepStep = [&](size_t step) {
+        if (step == 6) {
+            CHECK(gParkEvents == (std::vector<std::string>{"spi:1", "rec:0x1", "psci:0xfe"}));
+            gParkEvents.clear();
+            sheng_system_sleeping = 1;
+        } else if (step == 7) {
+            evSleepQuiesce = gParkEvents;
+            gParkEvents.clear();
+            sheng_system_sleeping = 0;
+            native_legacy_panel_off = 0;
+        }
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    gOnSleepStep = nullptr;
+    evPostSleepWake = gParkEvents;
+    CHECK(evSleepQuiesce == (std::vector<std::string>{"psci:0x0", "rec:0xff"}));
+    CHECK(evPostSleepWake == (std::vector<std::string>{"spi:0"}));
+
+    // 3. Boot-arg rollback cpufreq-panel-off-park=0 never parks cores or SPIs.
+    setup(0);
+    gBusySchedule.assign(8, {10, 10, 10, 10, 10, 10, 10, 10});
+    gSleepCalls = 0;
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    CHECK(gParkEvents.empty());
+    CHECK(lineFor(snapshot(), "version=").find("rec_mask=0xff panel_park=0") != std::string::npos);
 
     gHostGpuRenderActive.store(true, std::memory_order_relaxed);
     gHostPrimeRole.store(3u, std::memory_order_relaxed);
@@ -2555,6 +2757,7 @@ int main(int argc, char **argv) {
     else if (scenario == "d0-hid-boost") result = d0HidBoostTest();
     else if (scenario == "game-knee-policy") result = gameKneePolicyTest();
     else if (scenario == "bright-idle-l3") result = brightIdleL3Test();
+    else if (scenario == "panel-off-park") result = panelOffParkTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;
