@@ -231,6 +231,32 @@ static inline unsigned sheng_cpufreq_l3_target_index(
     return 0u;
 }
 
+/* Extended L3 target with bright-screen idle scaling (cpufreq-idle-l3-save=1):
+ * holds top L3 during HID boost, framing, active GPU load (>= 50 pm), CPU load (>= 300 pm),
+ * or before the 200 ms idle quiet hold completes; steps down on truly quiet bright desktops. */
+static inline unsigned sheng_cpufreq_l3_target_index_ex(
+    unsigned l3_count,
+    uint8_t l3_mode,
+    uint32_t max_busy_pm,
+    int framing,
+    int boost,
+    uint32_t gpu_busy_pm,
+    int idle_l3_save,
+    int idle_quiet)
+{
+    if (!l3_count) return 0u;
+    const unsigned top = l3_count - 1u;
+    if (l3_mode < SHENG_CPUFREQ_L3_MAX) {
+        return sheng_cpufreq_l3_target_index(l3_count, l3_mode, max_busy_pm, framing);
+    }
+    if (!idle_l3_save || !idle_quiet || boost || framing ||
+        gpu_busy_pm >= 50u || max_busy_pm >= 300u) {
+        return top;
+    }
+    if (max_busy_pm < 150u && gpu_busy_pm < 30u) return 0u;
+    return top / 3u;
+}
+
 // Versioned, fixed-width copy of the EPSS frequency LUT. Rows contain the exact
 // 32-bit MMIO value. A captured domain always contains all 40 rows;
 // duplicate_frequency_index marks the second row of the first adjacent equal-

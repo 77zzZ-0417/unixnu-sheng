@@ -138,6 +138,7 @@ static int gD2ShedTurboBootArg = -1;
 static int gD0HidBoostBootArg = -1;
 static int gGameKneeBootArg = -1;
 static int gAntiLmhBootArg = -1;
+static int gIdleL3SaveBootArg = -1;
 
 static uint64_t gThermalSampleNsOverride = 0;
 static uint32_t gThermalPeriodMs = 100;
@@ -219,6 +220,12 @@ extern "C" int PE_parse_boot_argn(const char *name, void *out, int size) {
     if (std::strcmp(name, "cpufreq-anti-lmh") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
         if (gAntiLmhBootArg < 0) return 0;
         const uint32_t v = static_cast<uint32_t>(gAntiLmhBootArg);
+        std::memcpy(out, &v, sizeof v);
+        return 1;
+    }
+    if (std::strcmp(name, "cpufreq-idle-l3-save") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
+        if (gIdleL3SaveBootArg < 0) return 0;
+        const uint32_t v = static_cast<uint32_t>(gIdleL3SaveBootArg);
         std::memcpy(out, &v, sizeof v);
         return 1;
     }
@@ -403,6 +410,7 @@ static void cleanup() {
     gD0HidBoostBootArg = -1;
     gGameKneeBootArg = -1;
     gAntiLmhBootArg = -1;
+    gIdleL3SaveBootArg = -1;
     armcpu_cpu_init_completed = 1;
     gRecCoreCalls.store(0u, std::memory_order_relaxed);
     gLastRecCoreMask.store(SHENG_CPU_MASK_ALL, std::memory_order_relaxed);
@@ -2449,6 +2457,78 @@ static int gameKneePolicyTest() {
     return 0;
 }
 
+static int brightIdleL3Test() {
+    auto setup = [&](int idleL3Arg) {
+        cleanup();
+        initSm8550Windows();
+        gIdleL3SaveBootArg = idleL3Arg;
+        configure(4, 0, 0, 1, 95, 88);
+        sheng_power_mode = SHENG_PM_AUTO;
+        native_legacy_panel_off = 0;
+        sheng_thermal_pressure_level = 0;
+        gHostGpuRenderActive.store(false, std::memory_order_relaxed);
+        gHostPrimeRole.store(2u, std::memory_order_relaxed);
+        sheng_gpu_busy_pm = 0u;
+        gIncrementSubmitOnSleep = false;
+        sheng_cpufreq_probe();
+    };
+    auto runN = [&](const std::array<uint32_t, 8> &busy, size_t n) -> std::string {
+        gBusySchedule.assign(n, busy);
+        gSleepCalls = 0;
+        try { governorThread(nullptr, 0); CHECK(false); }
+        catch (const StopSampler &) {}
+        return snapshot();
+    };
+
+    // 1. Static bright desktop (PM_AUTO, !boost, !framing, !hasGpuRender, gpu_busy=0, cpu<=10%):
+    //    After >= 200 ms quiet + 64 ms down-hold (~18 x 16 ms windows), L3 drops from 1708.8 MHz to 300 MHz!
+    setup(-1);
+    std::string text = runN({50, 50, 50, 50, 50, 50, 50, 50}, 24);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 300000);
+
+    // 2. Touch/HID boost snaps L3 immediately back to max (1708.8 MHz) on the very next window.
+    gBusySchedule.assign(2, {50, 50, 50, 50, 50, 50, 50, 50});
+    gSleepCalls = 0;
+    uint32_t afterTouchL3 = 0;
+    gOnSleepStep = [&](size_t step) {
+        if (step == 0) native_hid_input_events[6] = native_hid_input_events[6] + 1;
+        else if (step == 1) afterTouchL3 = gL3.votedKHz;
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    gOnSleepStep = nullptr;
+    CHECK(afterTouchL3 == 1708800);
+
+    // 3. Light background burst (20% CPU, gpu_busy=0) settles at intermediate step (>300 MHz, <1708.8 MHz).
+    setup(-1);
+    text = runN({200, 200, 200, 200, 200, 200, 200, 200}, 24);
+    const uint32_t midL3 = field(lineFor(text, "l3 "), "vote_khz");
+    CHECK(midL3 > 300000 && midL3 < 1708800);
+
+    // 4. Active GPU render (gaming) holds full 1708.8 MHz even if CPU happens to be quiet.
+    setup(-1);
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    text = runN({50, 50, 50, 50, 50, 50, 50, 50}, 24);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
+
+    // 5. High Power mode holds full 1708.8 MHz even when completely idle.
+    setup(-1);
+    sheng_power_mode = SHENG_PM_HIGH_POWER;
+    text = runN({50, 50, 50, 50, 50, 50, 50, 50}, 24);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
+
+    // 6. Rollback boot-arg cpufreq-idle-l3-save=0 holds full 1708.8 MHz even on quiet bright desktop.
+    setup(0);
+    text = runN({50, 50, 50, 50, 50, 50, 50, 50}, 24);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
+
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    gHostPrimeRole.store(3u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 450u;
+    cleanup();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string scenario(argv[1]);
@@ -2474,6 +2554,7 @@ int main(int argc, char **argv) {
     else if (scenario == "desktop-framing-no-choke") result = desktopFramingNoChokeTest();
     else if (scenario == "d0-hid-boost") result = d0HidBoostTest();
     else if (scenario == "game-knee-policy") result = gameKneePolicyTest();
+    else if (scenario == "bright-idle-l3") result = brightIdleL3Test();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;

@@ -288,6 +288,7 @@ bool gHidBoost = true;
 bool gD0HidBoost = true;
 bool gGameKneeEnabled = true;
 bool gPanelOffSave = true;
+bool gIdleL3Save = true;
 uint32_t gLastAwdlPanelOff = 0u;
 bool gAntiLmhEnabled = true;
 bool gMemBcmGameCapEnabled = true;
@@ -883,6 +884,7 @@ void governorThread(void *, wait_result_t) {
     bool ready[3] = {};
     unsigned l3Cur = 0;
     uint64_t l3DownNs = 0;
+    uint64_t l3IdleQuietNs = 0;
     bool l3Ready = false;
     uint64_t boostAbs = 0, gentleBoostAbs = 0, boostEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
@@ -952,7 +954,7 @@ void governorThread(void *, wait_result_t) {
                 downNs[d] = 0;
                 quietNs[d] = 0;
             }
-            if (l3Ready) { l3Cur = findL3AtForVoted(gL3.voted); l3DownNs = 0; }
+            if (l3Ready) { l3Cur = findL3AtForVoted(gL3.voted); l3DownNs = 0; l3IdleQuietNs = 0; }
             IOLockUnlock(gLock);
             memTier = gMemBcm.tier;
             memDownNs = 0;
@@ -1293,17 +1295,26 @@ void governorThread(void *, wait_result_t) {
             rec.busy_pm[d] = (uint16_t)busy[d];
         }
         if (gL3.va && gMode >= 3 && (rd32(gL3.va, kRegEnable) & 1)) {
+            const bool l3IdleCandidate = !panelOff && powerMode == SHENG_PM_AUTO &&
+                !boost && !framing && !hasGpuRender && gpuBusyPm < 50u && maxBusyPm < 300u;
+            l3IdleQuietNs = l3IdleCandidate ? (l3IdleQuietNs + ns) : 0ull;
+            const int l3IdleSave = (gIdleL3Save && powerMode == SHENG_PM_AUTO) ? 1 : 0;
+            const int l3IdleQuiet = l3IdleQuietNs >= 200000000ull ? 1 : 0;
             if (!l3Ready) {
                 buildL3Levels();
                 if (gL3Levels.count) {
-                    l3Cur = sheng_cpufreq_l3_target_index(gL3Levels.count, policy.l3_mode, maxBusyPm, framing ? 1 : 0);
+                    l3Cur = sheng_cpufreq_l3_target_index_ex(
+                        gL3Levels.count, policy.l3_mode, maxBusyPm, framing ? 1 : 0,
+                        boost ? 1 : 0, gpuBusyPm, l3IdleSave, l3IdleQuiet);
                     setL3Level(l3Cur);
                     l3Ready = true;
                 } else if (gL3.voted < 0) {
                     voteL3();
                 }
             } else if (gL3Levels.count) {
-                unsigned wantL3 = sheng_cpufreq_l3_target_index(gL3Levels.count, policy.l3_mode, maxBusyPm, framing ? 1 : 0);
+                unsigned wantL3 = sheng_cpufreq_l3_target_index_ex(
+                    gL3Levels.count, policy.l3_mode, maxBusyPm, framing ? 1 : 0,
+                    boost ? 1 : 0, gpuBusyPm, l3IdleSave, l3IdleQuiet);
                 unsigned maxL3 = sheng_cpufreq_l3_target_index(gL3Levels.count, policy.l3_mode, 1000u, 1);
                 const uint32_t gkL3Cap = sheng_game_knee_l3_cap_khz(pHotMc, gGameKneeEnabled ? 1 : 0, gameKneeActive ? 1 : 0);
                 if (gkL3Cap > 0u) {
@@ -1512,6 +1523,10 @@ extern "C" void sheng_cpufreq_probe(void) {
     static const char kArgPanelOffSave[] CF_RO_CONST = "cpufreq-panel-off-save";
     PE_parse_boot_argn(kArgPanelOffSave, &panelOffSave, sizeof(panelOffSave));
     gPanelOffSave = (panelOffSave != 0);
+    unsigned idleL3Save = 1;
+    static const char kArgIdleL3Save[] CF_RO_CONST = "cpufreq-idle-l3-save";
+    PE_parse_boot_argn(kArgIdleL3Save, &idleL3Save, sizeof(idleL3Save));
+    gIdleL3Save = (idleL3Save != 0);
     gLastAwdlPanelOff = 0u;
     PE_parse_boot_argn("cpufreq-frame-ms", &frameMs, sizeof(frameMs));
     gBoostMs = boostMs;
