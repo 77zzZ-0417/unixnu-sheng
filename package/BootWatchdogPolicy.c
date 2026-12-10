@@ -85,8 +85,21 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
 #endif
     ;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// macOS default disabled system LaunchDaemons, written to disabled.plist on every boot (labels verified in macOS 26C5035r).
+// The list lives here and not in PE_builtin_boot_args: disable-jobs is capped at 199 bytes and a command-line disable-jobs
+// replaces the built-in argument, while this list is always applied. enable-jobs=<label> re-enables one entry.
+// - cameracaptured, ReportMemoryException: no camera on this machine; memory-limit diagnostics cost up to 62% of a CPU.
+// - PerfPowerServices, PerfPowerServicesExtended, perfpowermetricd: power and battery logging, sampling that heats the SoC.
+// - tailspind, spindump: tailspin/spindump stack sampling and report generation.
+// - analyticsd, osanalytics.osanalyticshelper: analytics collection and report upload, nothing to report to here.
+// - modelcatalogd, triald.system: model catalog downloads and trial experiments, network and CPU for no local benefit.
+// User LaunchAgents (gui/501) are not covered by this system file.
 static const char macos_disabled_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
- "com.apple.cameracaptured,com.apple.ReportMemoryException";
+ "com.apple.cameracaptured,com.apple.ReportMemoryException,"
+ "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,"
+ "com.apple.tailspind,com.apple.spindump,"
+ "com.apple.analyticsd,com.apple.osanalytics.osanalyticshelper,"
+ "com.apple.modelcatalogd,com.apple.triald.system";
 #endif
 static char policy[6144],jobs[200],enable_jobs[200];
 volatile int sheng_watchdog_policy_status=-1;

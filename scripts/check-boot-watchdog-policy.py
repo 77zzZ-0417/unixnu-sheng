@@ -111,6 +111,13 @@ int main(void){
  /* Explicit enable-jobs overrides a default disabled job without duplicate keys. */
  reset();strcpy(jobs,"com.apple.CSCSupportd");strcpy(enable_arg,"com.apple.ReportMemoryException,com.openssh.sshd");
  assert(!run()&&!strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><true/>")&&strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><false/>"));
+ /* New default daemons are all disabled, and enable-jobs removes just the one named. */
+ static const char *const added[]={"com.apple.PerfPowerServices","com.apple.PerfPowerServicesExtended","com.apple.perfpowermetricd","com.apple.tailspind","com.apple.spindump","com.apple.analyticsd","com.apple.osanalytics.osanalyticshelper","com.apple.modelcatalogd","com.apple.triald.system"};
+ reset();assert(!run());
+ for(unsigned i=0;i<sizeof(added)/sizeof(added[0]);++i){char k[160];snprintf(k,sizeof(k),"<key>%s</key><true/>",added[i]);assert(strstr((char*)written_data,k));}
+ assert(strstr((char*)written_data,"<key>com.apple.cameracaptured</key><true/>")&&strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><true/>"));
+ reset();strcpy(enable_arg,"com.apple.analyticsd");assert(!run()&&strstr((char*)written_data,"<key>com.apple.analyticsd</key><false/>")&&!strstr((char*)written_data,"<key>com.apple.analyticsd</key><true/>"));
+ for(unsigned i=0;i<sizeof(added)/sizeof(added[0]);++i){if(!strcmp(added[i],"com.apple.analyticsd"))continue;char k[160];snprintf(k,sizeof(k),"<key>%s</key><true/>",added[i]);assert(strstr((char*)written_data,k));}
  /* Full lite=2 + maximum legal disable-jobs + enable-jobs fits cleanly in policy[6144] with intact XML tail. */
  reset();lite_arg=2;
  for(unsigned i=0;i<199;++i){jobs[i]=(i&1)?',':(char)('a'+(i/2)%26);enable_arg[i]=(i&1)?',':(char)('A'+(i/2)%26);}
