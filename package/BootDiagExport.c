@@ -142,6 +142,20 @@ static const char d_awdl_rxcfg[] BDE_DC = "AWDL receive-ring test variant";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             NULL, 0, unixnu_awdl_rxcfg, "I", d_awdl_rxcfg);
 
+extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_import));
+static int unixnu_psci_idle SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&armcpu_psci_idle_control) return ENOTSUP;
+  int value = armcpu_psci_idle_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return armcpu_psci_idle_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_psci_idle[] BDE_DC = "Opt-in ArmCpu PSCI CPU_SUSPEND idle mode (0=off, 1=panel_off, 2=adaptive)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_psci_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_psci_idle, "I", d_psci_idle);
+
 // One frame of the touch thread (TouchProbe.cpp) as text: its counters, the fingers it tracks and the frame's difference from the
 // reference at every node (TouchDiagExport.h). The read asks for a snapshot and waits up to two seconds for the next frame; idle, the
 // controller sends one about every 1.5 s. Without one in that time the previous snapshot is returned with fresh=0, or ENOENT when
@@ -1241,7 +1255,7 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
   if (&armcpu_stats_row) {
     char crow[256];
     static const char f_crow[] BL_DC_STR = "%s\n";
-    for (unsigned ci = 0; ci < 17; ++ci) {
+    for (unsigned ci = 0; ci < 20; ++ci) {
       if (!armcpu_stats_row(ci, crow, sizeof crow)) break;
       DD_PUT(f_crow, crow);
     }
