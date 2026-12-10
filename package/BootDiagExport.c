@@ -1052,11 +1052,13 @@ extern volatile uint32_t native_adreno_impw_seed_skip __attribute__((weak_import
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs_extra[5] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_ifpc[10] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_cross_type_steals[2] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_import));
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
+extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 
 // Live read-only display/GPU telemetry snapshot for SSH 120 Hz A/B benchmarking without rebooting into linux-log.
 // Read with `sysctl -n kern.unixnu_disp_diag` and `sysctl -b kern.unixnu_p1disp01 > p1disp01.bin`.
@@ -1083,7 +1085,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_p1disp01, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLF
 
 static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  enum { DispDiagCap = 8192 };
+  enum { DispDiagCap = 12288 };
   char *text = IOMallocData(DispDiagCap);
   uint64_t *dobs = IOMallocData(40 * sizeof(uint64_t));
   if (!text || !dobs) {
@@ -1211,6 +1213,12 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     DD_PUT(f_llcc, lc[0], lc[1], lc[2], lc[3], lc[4], lc[5], lc[10], lc[11],
            lc[6], lc[7], lc[8], lc[9], lc[12], lc[13], lc[14]);
   }
+  if (&native_gpu_ifpc) {
+    static const char f_ifpc[] BL_DC_STR =
+      "[gpu ifpc] en=%u active=%u gx=0x%x off=%u on=%u fw=%u fr=%u ffail=%u irqto=%u list=%u\n";
+    const volatile uint32_t *ip = native_gpu_ifpc;
+    DD_PUT(f_ifpc, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7], ip[8], ip[9]);
+  }
   if (&sheng_edge_cross_type_steals && &sheng_edge_idle_beside_excess) {
     static const char f_edge[] BL_DC_STR = "[edge] steals E=%u P=%u idle_beside_excess E=%u P=%u\n";
     DD_PUT(f_edge, sheng_edge_cross_type_steals[0], sheng_edge_cross_type_steals[1],
@@ -1229,6 +1237,14 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile int32_t *bs = &native_buttons_stats ? native_buttons_stats : NULL;
     DD_PUT(f_slp, sheng_sleep_stats[0], sheng_sleep_stats[1], sheng_sleep_stats[2], sheng_sleep_stats[3],
            sheng_sleep_stats[6], sheng_sleep_stats[7], bs ? bs[0] : 0, bs ? bs[1] : 0, bs ? bs[2] : 0);
+  }
+  if (&armcpu_stats_row) {
+    char crow[256];
+    static const char f_crow[] BL_DC_STR = "%s\n";
+    for (unsigned ci = 0; ci < 17; ++ci) {
+      if (!armcpu_stats_row(ci, crow, sizeof crow)) break;
+      DD_PUT(f_crow, crow);
+    }
   }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
   if (&native_pen_thp_diag) {
