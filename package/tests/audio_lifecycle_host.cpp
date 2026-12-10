@@ -65,6 +65,7 @@ static struct {
     ShengAudioControl *ctl;
     bool running,statusRead,tone,micReady,capturing,outputFault,inputFault,outputBlocked,inputBlocked;
     bool legacyGraphs,stockGraphs,priming,stockDapEnabled,outputMapUncertain,inputMapUncertain,micHardwareReady,hwMuted;
+    uint32_t periodFrames,periodBytes,capBytes,inFlightMax,leadFrames,inLeadFrames;
     uint32_t recoveryAttempts,inputRecoveryAttempts,micGraphMask;
     uint64_t next,done,first,capNext,capDone,capPos,outputProgress,inputProgress,outputRetry,inputRetry,ampProgress;
     uint32_t inFlight,capInFlight;
@@ -180,6 +181,8 @@ static bool nextAnswer(ArAnswer &a,uint32_t ms){
 }
 static void reset(bool stock=false){
     gAudio={};control={};descriptor={};std::memset(dma,0,sizeof dma);std::memset(playbackRing,0,sizeof playbackRing);std::memset(captureRing,0,sizeof captureRing);
+    gAudio.periodFrames=kPeriodFrames;gAudio.periodBytes=kPeriodBytes;gAudio.capBytes=kCapBytes;
+    gAudio.inFlightMax=kInFlight;gAudio.leadFrames=30*kPeriodFrames;gAudio.inLeadFrames=2*kPeriodFrames;
     std::memset(native_audio_stats,0,sizeof native_audio_stats);std::memset(native_mic_capture,0,sizeof native_mic_capture);
     native_audio_stats[6]=63;gAudio.up=1;gAudio.handle=7;gAudio.captureHandle=9;gAudio.dspAddr=0x1d0000000ULL;
     gAudio.bufferVa=dma;gAudio.out=playbackRing;gAudio.in=captureRing;gAudio.ctl=&control;gAudio.micReady=true;gAudio.micHardwareReady=true;gAudio.micGraphMask=3;

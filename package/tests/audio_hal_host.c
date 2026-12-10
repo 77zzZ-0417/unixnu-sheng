@@ -238,5 +238,24 @@ int main(void) {
         assert(gain() == 1.0f);
         assert(SetPropertyData(NULL, kMute, 0, &ma, 0, NULL, sizeof(UInt32) - 1, &mv) == kAudioHardwareBadPropertySizeError);
     }
+    // PR #182 low-latency macOS properties & out_consumed ghost-echo guard.
+    {
+        gControl->period_frames = 48u;
+        gControl->lead_frames = 288u;
+        gControl->in_lead_frames = 240u;
+        UInt32 val = 0;
+        AudioObjectPropertyAddress la = {kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput, 0};
+        assert(!propertyData(kDevice, &la, 0, NULL, sizeof val, &written, &val) && val == 48u);
+        la.mSelector = kAudioDevicePropertySafetyOffset;
+        assert(!propertyData(kDevice, &la, 0, NULL, sizeof val, &written, &val) && val == 288u);
+        la.mScope = kAudioObjectPropertyScopeInput;
+        la.mSelector = kAudioDevicePropertyLatency;
+        assert(!propertyData(kDevice, &la, 0, NULL, sizeof val, &written, &val) && val == 48u);
+        la.mSelector = kAudioDevicePropertySafetyOffset;
+        assert(!propertyData(kDevice, &la, 0, NULL, sizeof val, &written, &val) && val == 240u);
+        la.mScope = kAudioObjectPropertyScopeGlobal;
+        la.mSelector = kAudioDevicePropertyZeroTimeStampPeriod;
+        assert(!propertyData(kDevice, &la, 0, NULL, sizeof val, &written, &val) && val == 8192u);
+    }
     puts("PASS actual HAL retired xseq read-only CFNumber 0, zero-write compatibility, nonzero/malformed rejection, stored modes 0..3 ignored without storage/notifications, -72 dB system volume, native mute control and exact mute; no device opened");
 }
