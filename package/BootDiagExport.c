@@ -152,7 +152,7 @@ static int unixnu_psci_idle SYSCTL_HANDLER_ARGS {
   if (result || !req->newptr) return result;
   return armcpu_psci_idle_control(1, value) < 0 ? EINVAL : 0;
 }
-static const char d_psci_idle[] BDE_DC = "Opt-in ArmCpu PSCI CPU_SUSPEND idle mode (0=off, 1=panel_off, 2=adaptive)";
+static const char d_psci_idle[] BDE_DC = "Opt-in ArmCpu PSCI CPU_SUSPEND idle mode (0=off, 1=panel_off, 2=adaptive, 3=canary, 4=parked)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_psci_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             NULL, 0, unixnu_psci_idle, "I", d_psci_idle);
 
@@ -621,6 +621,22 @@ static const char d_power_mode[] BDE_DC = "Sheng platform power mode (0=auto, 1=
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_power_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_power_mode, "I",
             d_power_mode);
 
+extern int sheng_cpufreq_panel_off_park_control(int set, int value) __attribute__((weak_import));
+static int unixnu_panel_off_park SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_cpufreq_panel_off_park_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_cpufreq_panel_off_park_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_cpufreq_panel_off_park_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_panel_off_park[] BDE_DC = "Panel-off scheduler core-parking mode (0=off, 1=0x07 E-cores, 2=0x01 CPU0)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_off_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_panel_off_park, "I", d_panel_off_park);
+
 static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&sheng_charge_limit_pct) return ENOTSUP;
@@ -1073,6 +1089,8 @@ extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
+extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
+extern unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 
 // Live read-only display/GPU telemetry snapshot for SSH 120 Hz A/B benchmarking without rebooting into linux-log.
 // Read with `sysctl -n kern.unixnu_disp_diag` and `sysctl -b kern.unixnu_p1disp01 > p1disp01.bin`.
@@ -1258,6 +1276,20 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     for (unsigned ci = 0; ci < 20; ++ci) {
       if (!armcpu_stats_row(ci, crow, sizeof crow)) break;
       DD_PUT(f_crow, crow);
+    }
+  }
+  if (&native_backlight_bl_en) {
+    static const char f_blen[] BL_DC_STR =
+      "[backlight bl_en] gate=%u a=0x%x b=0x%x off=%u on=%u mask=0x%x\n";
+    const volatile uint32_t *be = native_backlight_bl_en;
+    DD_PUT(f_blen, be[0], be[1], be[2], be[3], be[4], be[5]);
+  }
+  if (&sheng_display_standby_diag_row) {
+    char drow[256];
+    static const char f_drow[] BL_DC_STR = "%s\n";
+    for (unsigned di = 0; di < 4; ++di) {
+      if (!sheng_display_standby_diag_row(di, drow, sizeof drow)) break;
+      DD_PUT(f_drow, drow);
     }
   }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
