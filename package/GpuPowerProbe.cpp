@@ -2680,7 +2680,7 @@ void heartbeat() {
             static const char kFmtHbFault[] GP_RO_CONST = "H%u flt#%u st=%x gx=%x ahb=%x r0=%x/%x";
             snprintf(row, sizeof row, kFmtHbFault, t, native_gpu_fault_irq[0], native_gpu_fault_irq[1],
                      native_gpu_fault_irq[3], native_gpu_fault_irq[5], native_gpu_fault_irq[6], native_gpu_fault_irq[7]);
-        } else if (ifpcLive) {
+        } else if (gIfpcWanted) {
             uint32_t gxSt = 3u;
             gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &gxSt);
             const volatile uint32_t *mem = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
