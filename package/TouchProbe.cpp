@@ -975,7 +975,7 @@ static void touchThread(void *, wait_result_t) {
         initPathTrace();
         uint64_t dozeAfter = 0;
         const uint64_t dozeStart = mach_absolute_time();
-        struct touch_doze_state doze = {dozeStart, dozeStart, false};
+        struct touch_doze_state doze = {dozeStart, dozeStart, false, 0, false};
         nanoseconds_to_absolutetime(3000000000ull, &dozeAfter);
         uint64_t lastDozeAsk = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -1192,6 +1192,7 @@ static void touchThread(void *, wait_result_t) {
                         break;
                     case TouchLidRebuild:
                         nvt_touch_rebuild(s->core, NVT_REBUILD_LID);
+                        touch_doze_contact(&doze, mach_absolute_time());
                         native_touch_filter[1] = native_touch_filter[1] + 1;
                         IOLog("sheng touch: reference rebuilt after lid/panel wake (lid %u, heal %u, stylus frames %u)\n",
                               native_touch_filter[1], native_touch_filter[2], native_touch_filter[0]);
@@ -1376,9 +1377,12 @@ static void touchThread(void *, wait_result_t) {
             }
             if (!irqArmed || consecutiveStale == 0) {
                 // After every non-stale wake, whatever it announced. A wake after a silence is the controller coming out of doze: the three
-                // seconds count from there, so the frames before the finger's first one do not send it back.
+                // seconds count from there, so the frames before the finger's first one do not send it back. When resting (lid/panel off)
+                // frames are skipped before full decode, let the lidFeed rate-limited loop below handle doze instead of treating them as
+                // active scanning.
                 const uint64_t now = mach_absolute_time();
-                const auto action = touch_doze_wake(&doze, now, dozeAfter, gScriptedDown);
+                const bool activeScan = !lidFeed.lifted && (native_touch_doze[3] == 4u);
+                const auto action = touch_doze_wake_scan(&doze, now, dozeAfter, gScriptedDown, activeScan);
                 if (action == TouchDozeWake) {
                     native_touch_doze[2] = native_touch_doze[2] + 1;
                 } else if (action == TouchDozeAttempt) {

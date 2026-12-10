@@ -7,7 +7,7 @@ static unsigned checks;
 
 static void success_and_wake(void)
 {
-    struct touch_doze_state state = {0, 0, false};
+    struct touch_doze_state state = {0, 0, false, 0, false};
     CHECK(touch_doze_wake(&state, 9, 10, false) == TouchDozeNone);
     CHECK(touch_doze_wake(&state, 10, 10, false) == TouchDozeAttempt);
     touch_doze_result(&state, 10, true);
@@ -17,7 +17,7 @@ static void success_and_wake(void)
 
 static void failure_then_retry(void)
 {
-    struct touch_doze_state state = {0, 0, false};
+    struct touch_doze_state state = {0, 0, false, 0, false};
     CHECK(touch_doze_wake(&state, 9, 10, false) == TouchDozeNone);
     CHECK(touch_doze_wake(&state, 10, 10, false) == TouchDozeAttempt);
     touch_doze_result(&state, 10, false);
@@ -31,7 +31,7 @@ static void failure_then_retry(void)
 
 static void sustained_failure(void)
 {
-    struct touch_doze_state state = {0, 0, false};
+    struct touch_doze_state state = {0, 0, false, 0, false};
     unsigned attempts = 0;
     for (uint64_t now = 1; now <= 1200; ++now) {
         enum touch_doze_action action = touch_doze_wake(&state, now, 120, false);
@@ -47,7 +47,7 @@ static void sustained_failure(void)
 
 static void resets(void)
 {
-    struct touch_doze_state state = {0, 0, false};
+    struct touch_doze_state state = {0, 0, false, 0, false};
     CHECK(touch_doze_wake(&state, 9, 10, false) == TouchDozeNone);
     CHECK(touch_doze_wake(&state, 10, 10, false) == TouchDozeAttempt);
     touch_doze_result(&state, 10, true);
@@ -72,7 +72,7 @@ static void resets(void)
 static void wraparound(void)
 {
     const uint64_t base = UINT64_MAX - 4;
-    struct touch_doze_state state = {base, base, false};
+    struct touch_doze_state state = {base, base, false, 0, false};
     CHECK(touch_doze_wake(&state, base + 9, 10, false) == TouchDozeNone);
     CHECK(touch_doze_wake(&state, base + 10, 10, false) == TouchDozeAttempt);
     touch_doze_result(&state, base + 10, false);
@@ -83,6 +83,44 @@ static void wraparound(void)
     CHECK(touch_doze_wake(&state, base + 21, 10, false) == TouchDozeWake);
 }
 
+static void stuck_active_scan_recovers(void)
+{
+    /* Simulates controller waking from type=2 doze (1.4s < 3s) or panel_off into stuck
+     * type=4 active scanning (120 Hz) with zero contacts while `asked` is already true. */
+    struct touch_doze_state state = {0, 0, false, 0, false};
+    CHECK(touch_doze_wake_scan(&state, 9, 10, false, true) == TouchDozeNone);
+    CHECK(touch_doze_wake_scan(&state, 10, 10, false, true) == TouchDozeAttempt);
+    touch_doze_result(&state, 10, true);
+    /* In type=2 doze (active_scan=false, interval 5 < 10): never re-sends SPI doze. */
+    for (uint64_t now = 15; now <= 100; now += 5)
+        CHECK(touch_doze_wake_scan(&state, now, 10, false, false) == TouchDozeWake);
+    /* Controller spuriously leaves doze to type=4 active scan at t=101 (no finger):
+     * must wait a full doze_after (10) grace window before retrying at t=111. */
+    for (uint64_t now = 101; now <= 110; ++now)
+        CHECK(touch_doze_wake_scan(&state, now, 10, false, true) == TouchDozeWake);
+    CHECK(touch_doze_wake_scan(&state, 111, 10, false, true) == TouchDozeAttempt);
+    touch_doze_result(&state, 111, true);
+    /* If chip still ignores doze and keeps emitting type=4, retry is rate-limited to every 10. */
+    for (uint64_t now = 112; now <= 121; ++now)
+        CHECK(touch_doze_wake_scan(&state, now, 10, false, true) == TouchDozeWake);
+    CHECK(touch_doze_wake_scan(&state, 122, 10, false, true) == TouchDozeAttempt);
+    touch_doze_result(&state, 122, true);
+    /* Once chip finally drops back to type=2 doze (active_scan=false), retries stop. */
+    for (uint64_t now = 127; now <= 200; now += 5)
+        CHECK(touch_doze_wake_scan(&state, now, 10, false, false) == TouchDozeWake);
+    /* If scripted_down is held during active scan, doze is suppressed and grace resets. */
+    for (uint64_t now = 201; now <= 215; ++now)
+        CHECK(touch_doze_wake_scan(&state, now, 10, true, true) == TouchDozeWake);
+    CHECK(touch_doze_wake_scan(&state, 216, 10, false, true) == TouchDozeWake);
+    CHECK(touch_doze_wake_scan(&state, 225, 10, false, true) == TouchDozeWake);
+    CHECK(touch_doze_wake_scan(&state, 226, 10, false, true) == TouchDozeAttempt);
+    /* Failed SPI during stuck-active retry falls back cleanly to normal retry cadence. */
+    touch_doze_result(&state, 226, false);
+    CHECK(!state.asked);
+    CHECK(touch_doze_wake_scan(&state, 235, 10, false, true) == TouchDozeNone);
+    CHECK(touch_doze_wake_scan(&state, 236, 10, false, true) == TouchDozeAttempt);
+}
+
 int main(void)
 {
     success_and_wake();
@@ -90,6 +128,7 @@ int main(void)
     sustained_failure();
     resets();
     wraparound();
+    stuck_active_scan_recovers();
     printf("checks %u\n", checks);
     return 0;
 }
