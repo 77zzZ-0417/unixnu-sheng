@@ -1052,7 +1052,7 @@ extern volatile uint32_t native_adreno_impw_seed_skip __attribute__((weak_import
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs_extra[5] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));
-extern volatile uint32_t native_gpu_ifpc[10] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_ifpc[12] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_cross_type_steals[2] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_import));
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
@@ -1215,9 +1215,9 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
   }
   if (&native_gpu_ifpc) {
     static const char f_ifpc[] BL_DC_STR =
-      "[gpu ifpc] en=%u active=%u gx=0x%x off=%u on=%u fw=%u fr=%u ffail=%u irqto=%u list=%u\n";
+      "[gpu ifpc] en=%u active=%u gx=0x%x off=%u on=%u fw=%u fr=%u ffail=%u irqto=%u list=%u pauses=%u resumes=%u\n";
     const volatile uint32_t *ip = native_gpu_ifpc;
-    DD_PUT(f_ifpc, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7], ip[8], ip[9]);
+    DD_PUT(f_ifpc, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7], ip[8], ip[9], ip[10], ip[11]);
   }
   if (&sheng_edge_cross_type_steals && &sheng_edge_idle_beside_excess) {
     static const char f_edge[] BL_DC_STR = "[edge] steals E=%u P=%u idle_beside_excess E=%u P=%u\n";

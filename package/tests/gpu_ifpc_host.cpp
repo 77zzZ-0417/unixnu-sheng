@@ -209,12 +209,40 @@ static void testIrqPollFence(void)
     }
 }
 
+static void testLoadKeepalivePolicy(void)
+{
+    /* Clean bright desktop: stays in IFPC (unpaused) for 99.8% GX off */
+    CHECK(sheng_gpu_ifpc_should_pause(3u, 3u, 0u, 0, 0, 0ull, 0) == 0);
+    CHECK(sheng_gpu_ifpc_should_pause(3u, 3u, 80u, 0, 0, 0ull, 0) == 0);
+    CHECK(sheng_gpu_ifpc_should_pause(4u, 3u, 249u, 0, 0, 0ull, 0) == 0);
+
+    /* Active 3D / heavy load triggers immediate pause via any of the 3 signals */
+    CHECK(sheng_gpu_ifpc_should_pause(3u, 3u, 0u, 1, 0, 0ull, 0) == 1);
+    CHECK(sheng_gpu_ifpc_should_pause(5u, 3u, 0u, 0, 0, 0ull, 0) == 1);
+    CHECK(sheng_gpu_ifpc_should_pause(3u, 3u, 250u, 0, 0, 0ull, 0) == 1);
+
+    /* Hysteresis while paused: never flap on brief gaps, elevated OPP, or active render */
+    CHECK(sheng_gpu_ifpc_should_pause(3u, 3u, 0u, 0, 0, 199999999ull, 1) == 1);
+    CHECK(sheng_gpu_ifpc_should_pause(4u, 3u, 0u, 0, 0, 500000000ull, 1) == 1);
+    CHECK(sheng_gpu_ifpc_should_pause(3u, 3u, 100u, 0, 0, 500000000ull, 1) == 1);
+    CHECK(sheng_gpu_ifpc_should_pause(3u, 3u, 0u, 1, 0, 500000000ull, 1) == 1);
+
+    /* Clean return to desktop after >= 200 ms quiet at floor resumes IFPC */
+    CHECK(sheng_gpu_ifpc_should_pause(3u, 3u, 99u, 0, 0, 200000000ull, 1) == 0);
+    CHECK(sheng_gpu_ifpc_should_pause(1u, 3u, 0u, 0, 0, 250000000ull, 1) == 0);
+
+    /* panel_off ALWAYS overrides load pause so GX collapses immediately on screen off */
+    CHECK(sheng_gpu_ifpc_should_pause(10u, 1u, 1000u, 1, 1, 0ull, 0) == 0);
+    CHECK(sheng_gpu_ifpc_should_pause(10u, 1u, 1000u, 1, 1, 0ull, 1) == 0);
+}
+
 int main(void)
 {
     testTableMatchesPinnedAdreno740();
     testPackPwrupLayout();
     testFencedWrite();
     testIrqPollFence();
+    testLoadKeepalivePolicy();
     printf("gpu_ifpc_host: %u checks PASS\n", gChecks);
     return 0;
 }

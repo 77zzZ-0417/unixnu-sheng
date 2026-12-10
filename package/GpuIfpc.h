@@ -207,4 +207,35 @@ static inline int sheng_gpu_ifpc_irq_poll_fence(
     return -3;
 }
 
+/* Load-gated IFPC keepalive thresholds: pause IFPC (hold GMU_OOB_GPU_SET and bypass
+ * fenced CP_RB_WPTR writes) during active 3D rendering so the 300 us GMU IFPC hysteresis
+ * does not collapse/restore GX between back-to-back submits, and release OOB once idle
+ * at floor for >= 200 ms or immediately on panel_off. */
+#define SHENG_GPU_IFPC_PAUSE_LEVEL 5u
+#define SHENG_GPU_IFPC_PAUSE_BUSY_PM 250u
+#define SHENG_GPU_IFPC_RESUME_BUSY_PM 100u
+#define SHENG_GPU_IFPC_RESUME_QUIET_NS 200000000ull
+
+static inline int sheng_gpu_ifpc_should_pause(
+    unsigned cur_level,
+    unsigned floor_level,
+    uint32_t busy_pm,
+    int active_render,
+    int panel_off,
+    uint64_t quiet_ns,
+    int currently_paused)
+{
+    if (panel_off) return 0;
+    if (!currently_paused) {
+        return (active_render || cur_level >= SHENG_GPU_IFPC_PAUSE_LEVEL ||
+                busy_pm >= SHENG_GPU_IFPC_PAUSE_BUSY_PM) ? 1 : 0;
+    }
+    if (!active_render && cur_level <= floor_level &&
+        busy_pm < SHENG_GPU_IFPC_RESUME_BUSY_PM &&
+        quiet_ns >= SHENG_GPU_IFPC_RESUME_QUIET_NS) {
+        return 0;
+    }
+    return 1;
+}
+
 #endif /* SHENG_GPU_IFPC_H */
