@@ -2,12 +2,16 @@
 // Pure-C11/C++17 display standby hardware constants, KTZ8866 BL_EN helper, MSM DSI 6G
 // CMD DMA short-write packer, DISP_CC CBCR gate ordering, FSM planner, and audit formatter.
 // All SM8550 register bases/offsets verified against pinned ianchb/sm8550-mainline @ 42f3b40c
-// (sm8550.dtsi, dpu_hw_intf.c, dsi.xml, dsi_cfg.c, dsi_host.c, dispcc-sm8550.c, ktz8866.c).
+// (sm8550.dtsi, dpu_hw_intf.c, dsi.xml, dsi_cfg.c, dsi_host.c, dsi_manager.c, dispcc-sm8550.c,
+// ktz8866.c, panel-novatek-nt36532e.c) and live cd88cc Stage 1B hardware dump.
 // Zero kernel dependencies; host-tested by scripts/check-display-standby-host.py.
 #ifndef SHENG_DISPLAY_STANDBY_H
 #define SHENG_DISPLAY_STANDBY_H
 #include <stddef.h>
 #include <stdint.h>
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
 #if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
 #include <libkern/libkern.h>
 #else
@@ -25,7 +29,7 @@ extern "C" {
 #define SHENG_KTZ8866_REG_BRT_MSB       0x05u
 #define SHENG_KTZ8866_REG_BL_EN         0x08u
 #define SHENG_KTZ8866_BL_EN_BIT         0x40u // BIT(6): WLED boost + backlight enable
-#define SHENG_KTZ8866_BL_SINKS_MASK     0x1fu // bits 4:0: 5 LED current sinks
+#define SHENG_KTZ8866_BL_SINKS_MASK     0x3fu // bits 5:0: 6 LED current sinks (live hw: 0x7f)
 
 static inline uint8_t sheng_ktz8866_bl_en_value(uint8_t initial_reg, int enable)
 {
@@ -33,7 +37,7 @@ static inline uint8_t sheng_ktz8866_bl_en_value(uint8_t initial_reg, int enable)
                   : (uint8_t)(initial_reg & (uint8_t)(~SHENG_KTZ8866_BL_EN_BIT));
 }
 
-// ---- SM8550 MDSS / DPU 9.2 MDP / Dual DSI 6G v2.7 / DISP_CC physical map ----
+// ---- SM8550 MDSS / DPU 9.0 MDP / Dual DSI 6G v2.7 / DISP_CC physical map ----
 #define SHENG_DISP_MDSS_BASE            UINT64_C(0x0ae00000)
 #define SHENG_DISP_MDSS_SIZE            UINT64_C(0x1000)
 #define SHENG_DISP_MDP_BASE             UINT64_C(0x0ae01000)
@@ -50,8 +54,19 @@ static inline uint8_t sheng_ktz8866_bl_en_value(uint8_t initial_reg, int enable)
 #define SHENG_DISP_INTF_STATUS          0x26cu
 #define SHENG_DISP_INTF_STATUS_ACTIVE   0x00000001u
 
+// SM8550 MDSS SMMU identity-mapped 32-bit DMA range (NativeUfs.cpp bank 3 l1[2..3]).
+#define SHENG_DISP_DMA_IOVA_MIN         UINT64_C(0x80000000)
+#define SHENG_DISP_DMA_IOVA_MAX         UINT64_C(0x100000000)
+
+static inline int sheng_disp_dma_pa_valid(uint64_t pa, uint64_t bytes)
+{
+    if (bytes == 0u || pa < SHENG_DISP_DMA_IOVA_MIN) return 0;
+    if (pa > SHENG_DISP_DMA_IOVA_MAX || bytes > SHENG_DISP_DMA_IOVA_MAX - pa) return 0;
+    return (pa & 3u) == 0u ? 1 : 0;
+}
+
 // SM8550 DSI 6G v2.7.0 (dsi_cfg.c sm8550_dsi_cfg.io_offset = DSI_6G_REG_SHIFT = 4):
-// Raw physical +0x000 is 6G_HW_VERSION; every other dsi.xml register lies at offset + 4.
+// Raw physical +0x000 is 6G_HW_VERSION (0x20070000 on live sheng); every other dsi.xml register lies at offset + 4.
 #define SHENG_DISP_DSI0_BASE            UINT64_C(0x0ae94000)
 #define SHENG_DISP_DSI1_BASE            UINT64_C(0x0ae96000)
 #define SHENG_DISP_DSI_SIZE             UINT64_C(0x400)
@@ -73,9 +88,52 @@ static inline uint8_t sheng_ktz8866_bl_en_value(uint8_t initial_reg, int enable)
 #define SHENG_DSI_XML_CLK_CTRL          0x118u
 #define SHENG_DSI_XML_CLK_STATUS        0x11cu
 
+// DSI_CTRL bits (dsi.xml; live sheng bootloader value: 0x1f7).
+#define SHENG_DSI_CTRL_ENABLE           (1u << 0)
+#define SHENG_DSI_CTRL_VID_MODE_EN      (1u << 1)
+#define SHENG_DSI_CTRL_CMD_MODE_EN      (1u << 2)
+#define SHENG_DSI_CTRL_ENGINES_MASK     (SHENG_DSI_CTRL_ENABLE | SHENG_DSI_CTRL_VID_MODE_EN | SHENG_DSI_CTRL_CMD_MODE_EN)
+
+// DSI_STATUS0 bits (dsi.xml).
+#define SHENG_DSI_STATUS0_CMD_BUSY      (1u << 0)
+#define SHENG_DSI_STATUS0_DMA_BUSY      (1u << 1)
+#define SHENG_DSI_STATUS0_VID_BUSY      (1u << 3)
+#define SHENG_DSI_STATUS0_ALL_BUSY      0x1fu
+
+// DSI_CMD_DMA_CTRL bits (dsi.xml; live sheng bootloader value: 0x14000000).
+#define SHENG_DSI_CMD_DMA_LOW_POWER     (1u << 26)
+#define SHENG_DSI_CMD_DMA_FROM_FB       (1u << 28)
+#define SHENG_DSI_CMD_DMA_BROADCAST_EN  (1u << 31)
+
+// DSI_INTR_CTRL bits (dsi.xml; odd bits are IRQ masks, even bits are W1C status).
+#define SHENG_DSI_IRQ_CMD_DMA_DONE      (1u << 0)
+#define SHENG_DSI_IRQ_VIDEO_DONE        (1u << 16)
+#define SHENG_DSI_IRQ_MASK_BITS         0x02220202u
+
+// DSI_CLK_CTRL / DSI_CLK_STATUS bits (dsi.xml; live sheng bootloader clk_ctrl=0x23f).
+#define SHENG_DSI_CLK_CTRL_ENABLE_CLKS  0x23fu
+#define SHENG_DSI_CLK_STATUS_PLL_UNLOCK (1u << 16)
+
 static inline uint32_t sheng_dsi_reg_off(uint32_t xml_offset)
 {
     return xml_offset + SHENG_DSI_6G_REG_SHIFT;
+}
+
+static inline uint32_t sheng_dsi_ctrl_for_lp_cmd(uint32_t saved_ctrl)
+{
+    return (saved_ctrl & ~SHENG_DSI_CTRL_VID_MODE_EN) |
+           SHENG_DSI_CTRL_ENABLE | SHENG_DSI_CTRL_CMD_MODE_EN;
+}
+
+static inline uint32_t sheng_dsi_ctrl_paused(uint32_t saved_ctrl)
+{
+    return saved_ctrl & ~SHENG_DSI_CTRL_ENGINES_MASK;
+}
+
+static inline uint32_t sheng_dsi_intr_clear_word(uint32_t cur_intr, uint32_t clear_status_bits)
+{
+    /* Preserve IRQ mask bits verbatim; write 1 only to the requested W1C status bits. */
+    return (cur_intr & SHENG_DSI_IRQ_MASK_BITS) | (clear_status_bits & ~SHENG_DSI_IRQ_MASK_BITS);
 }
 
 // MIPI DSI DCS short write data types and MSM DSI 6G DMA header flags (dsi_host.c:dsi_cmd_dma_add).
@@ -147,8 +205,16 @@ static inline int sheng_disp_mmio_clocks_ready(uint32_t mdss_gdsc, uint32_t ahb_
            ((ahb_cbcr & SHENG_DISP_CC_CBCR_CLK_OFF) == 0u);
 }
 
+static inline int sheng_disp_cbcr_is_running(uint32_t cbcr)
+{
+    return ((cbcr & SHENG_DISP_CC_CBCR_ENABLE) != 0u) &&
+           ((cbcr & SHENG_DISP_CC_CBCR_CLK_OFF) == 0u);
+}
+
 // Stage 1D CBCR gating order (leaf pixel/byte/esc clocks first, MDP core last; never AHB or GDSC).
 // Ungating on wake runs in exact reverse order.
+// Note: live cd88cc Stage 1B showed mdp_lut=0x0 at boot; saved_cbcr_mask automatically skips
+// any branch that was not running at baseline capture.
 enum { SHENG_DISP_CC_GATE_COUNT = 11 };
 
 static inline uint32_t sheng_disp_cc_gate_reg(unsigned index)
@@ -180,7 +246,8 @@ enum sheng_disp_standby_mode {
     SHENG_DISP_MODE_OFF     = 0u,
     SHENG_DISP_MODE_AUDIT   = 1u, // Read-only register audit (zero writes)
     SHENG_DISP_MODE_SOFT    = 2u, // Stage 1C: DCS 0x28/0x10 + INTF/DSI pause
-    SHENG_DISP_MODE_CLKGATE = 3u, // Stage 1D: Stage 1C + DISP_CC CBCR gate / DSI ULPS
+    SHENG_DISP_MODE_CLKGATE = 3u, // Stage 1D: Stage 1C + DISP_CC CBCR gate
+    SHENG_DISP_MODE_MAX     = 3u,
 };
 
 enum sheng_disp_standby_state {
@@ -201,6 +268,7 @@ enum sheng_disp_standby_action {
 };
 
 #define SHENG_DISP_STANDBY_MAX_TIMEOUTS 3u
+#define SHENG_DISP_STANDBY_DEBOUNCE_MS  500u
 
 struct sheng_disp_standby_decision {
     uint32_t action;
@@ -226,6 +294,11 @@ static inline struct sheng_disp_standby_decision sheng_disp_standby_plan(
         return d;
     }
     if (mode < SHENG_DISP_MODE_SOFT) {
+        // Runtime downgrade from mode 2/3 -> 0/1 while asleep must cleanly wake the display.
+        if (state == SHENG_DISP_STATE_ASLEEP || state == SHENG_DISP_STATE_SLEEPING) {
+            d.action = SHENG_DISP_ACTION_EXIT_CLKGATE;
+            d.next_state = SHENG_DISP_STATE_WAKING;
+        }
         return d;
     }
     const int target_sleep = (want_off || in_system_sleep) ? 1 : 0;
@@ -245,7 +318,7 @@ static inline struct sheng_disp_standby_decision sheng_disp_standby_plan(
     return d;
 }
 
-// ---- Read-only hardware audit snapshot (Stage 1B) ----
+// ---- Read-only hardware audit + Stage 1C/1D runtime telemetry snapshot ----
 struct sheng_disp_dsi_audit {
     uint32_t hw_version;
     uint32_t ctrl;
@@ -262,7 +335,7 @@ struct sheng_disp_dsi_audit {
 struct sheng_disp_standby_audit {
     uint32_t requested_mode;
     uint32_t active_mode;
-    int32_t  stage;          // 0=off, 1=mapped, 2=sampled, <0=map error
+    int32_t  stage;          // 0=off, 1=mapped, 2=sampled, 3=active-ready, <0=init error
     uint32_t mmio_ready;     // 1 if MDSS_GDSC PWR_ON && AHB !CLK_OFF
     uint32_t samples;
     // DISP_CC
@@ -287,7 +360,27 @@ struct sheng_disp_standby_audit {
     uint32_t intf_vsync_period[2];
     // DSI0 (master) & DSI1 (slave)
     struct sheng_disp_dsi_audit dsi[2];
+    // Stage 1C/1D runtime counters
+    uint32_t fsm_state;
+    uint32_t clocks_gated;
+    uint32_t sleeps;
+    uint32_t wakes;
+    uint32_t dcs_tx_ok;
+    uint32_t dcs_tx_fail;
+    uint32_t intf_stop_fail;
+    uint32_t intf_start_fail;
+    uint32_t clk_gates;
+    uint32_t clk_ungates;
+    uint32_t clk_fail;
+    uint32_t consec_timeouts;
+    int32_t  last_err;
+    uint32_t last_dcs_us;
+    uint32_t last_wake_ms;
+    uint32_t dma_pa;
+    uint32_t saved_cbcr_mask;
 };
+
+enum { SHENG_DISP_STANDBY_DIAG_ROWS = 5 };
 
 static inline unsigned sheng_disp_standby_format_row(
     const struct sheng_disp_standby_audit *a,
@@ -318,6 +411,13 @@ static inline unsigned sheng_disp_standby_format_row(
             "[disp dsi%u] ver=0x%x ctrl=0x%x st0=0x%x vid0=0x%x dma=0x%x lane_st=0x%x lane_ctl=0x%x clk_ctl=0x%x clk_st=0x%x intr=0x%x",
             idx, d->hw_version, d->ctrl, d->status0, d->vid_cfg0, d->cmd_dma_ctrl,
             d->lane_status, d->lane_ctrl, d->clk_ctrl, d->clk_status, d->intr_ctrl);
+    } else if (row_index == 4u) {
+        n = snprintf(out, cap,
+            "[disp pm] fsm=%u gated=%u slp=%u wk=%u dcs=%u/%u intf_f=%u/%u clk=%u/%u/%u to=%u err=%d dcs_us=%u wk_ms=%u dma=0x%x cbcr=0x%x",
+            a->fsm_state, a->clocks_gated, a->sleeps, a->wakes, a->dcs_tx_ok, a->dcs_tx_fail,
+            a->intf_stop_fail, a->intf_start_fail, a->clk_gates, a->clk_ungates, a->clk_fail,
+            a->consec_timeouts, a->last_err, a->last_dcs_us, a->last_wake_ms,
+            a->dma_pa, a->saved_cbcr_mask);
     } else {
         return 0u;
     }
@@ -330,6 +430,12 @@ static inline unsigned sheng_disp_standby_format_row(
 
 void sheng_display_standby_probe(void) __attribute__((weak_import));
 unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
+int sheng_display_standby_control(int set, int value) __attribute__((weak_import));
+void sheng_display_standby_notify(bool off) __attribute__((weak_import));
+void sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));
+void sheng_display_standby_wake_async(void) __attribute__((weak_import));
+void sheng_touch_post_display_wake(void) __attribute__((weak_import));
 
 #ifdef __cplusplus
 }

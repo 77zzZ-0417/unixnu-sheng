@@ -61,6 +61,22 @@ static void test_dsi_6g_offsets_and_dcs_packing(void)
     sheng_dsi_pack_dcs_short(2u, 0x51u, 1, 0x7fu, 0, pkt);
     CHECK(pkt[0] == 0x51u && pkt[1] == 0x7fu && pkt[2] == 0x95u && pkt[3] == 0x00u);
     CHECK(sheng_dsi_pack_dcs_short_u32(2u, 0x51u, 1, 0x7fu, 0) == 0x00957f51u);
+
+    // DSI_CTRL LP CMD & paused masks (live bootloader ctrl = 0x1f7).
+    CHECK(sheng_dsi_ctrl_for_lp_cmd(0x1f7u) == 0x1f5u);
+    CHECK(sheng_dsi_ctrl_paused(0x1f7u) == 0x1f0u);
+    // INTR_CTRL W1C helper preserves IRQ enable masks (odd bits) and sets only requested status bits.
+    CHECK(sheng_dsi_intr_clear_word(0x10000u, SHENG_DSI_IRQ_CMD_DMA_DONE) == 0x1u);
+    CHECK(sheng_dsi_intr_clear_word(0x02020001u, SHENG_DSI_IRQ_CMD_DMA_DONE | SHENG_DSI_IRQ_VIDEO_DONE) == 0x02030001u);
+    // MDSS SMMU 32-bit identity DMA range validator [0x80000000, 0x100000000).
+    CHECK(sheng_disp_dma_pa_valid(0x80000000ull, 4096u) == 1);
+    CHECK(sheng_disp_dma_pa_valid(0xbab00000ull, 4096u) == 1);
+    CHECK(sheng_disp_dma_pa_valid(0xfffff000ull, 4096u) == 1);
+    CHECK(sheng_disp_dma_pa_valid(0x7ffff000ull, 4096u) == 0);
+    CHECK(sheng_disp_dma_pa_valid(0x100000000ull, 4096u) == 0);
+    CHECK(sheng_disp_dma_pa_valid(0xfffff800ull, 4096u) == 0);
+    CHECK(sheng_disp_dma_pa_valid(0xbab00001ull, 4096u) == 0);
+    CHECK(sheng_disp_dma_pa_valid(0xbab00000ull, 0u) == 0);
 }
 
 static void test_disp_cc_order_and_clock_guard(void)
@@ -93,6 +109,10 @@ static void test_disp_cc_order_and_clock_guard(void)
     CHECK(sheng_disp_mmio_clocks_ready(0u, SHENG_DISP_CC_CBCR_ENABLE) == 0);
     CHECK(sheng_disp_mmio_clocks_ready(SHENG_DISP_CC_GDSC_PWR_ON, SHENG_DISP_CC_CBCR_CLK_OFF) == 0);
     CHECK(sheng_disp_mmio_clocks_ready(0u, SHENG_DISP_CC_CBCR_CLK_OFF) == 0);
+    CHECK(sheng_disp_cbcr_is_running(0x1u) == 1);
+    CHECK(sheng_disp_cbcr_is_running(0x0u) == 0);
+    CHECK(sheng_disp_cbcr_is_running(0x80000000u) == 0);
+    CHECK(sheng_disp_cbcr_is_running(0x80000001u) == 0);
 }
 
 static void test_standby_fsm_and_formatter(void)
@@ -104,6 +124,11 @@ static void test_standby_fsm_and_formatter(void)
     CHECK(d.action == SHENG_DISP_ACTION_NONE && d.next_state == SHENG_DISP_STATE_AWAKE);
     d = sheng_disp_standby_plan(SHENG_DISP_MODE_AUDIT, SHENG_DISP_STATE_AWAKE, 1, 1, 0u);
     CHECK(d.action == SHENG_DISP_ACTION_NONE && d.next_state == SHENG_DISP_STATE_AWAKE);
+    // Runtime downgrade from mode 2/3 -> 0/1 while ASLEEP forces a clean wake exit.
+    d = sheng_disp_standby_plan(SHENG_DISP_MODE_AUDIT, SHENG_DISP_STATE_ASLEEP, 1, 0, 0u);
+    CHECK(d.action == SHENG_DISP_ACTION_EXIT_CLKGATE && d.next_state == SHENG_DISP_STATE_WAKING);
+    d = sheng_disp_standby_plan(SHENG_DISP_MODE_OFF, SHENG_DISP_STATE_ASLEEP, 1, 0, 0u);
+    CHECK(d.action == SHENG_DISP_ACTION_EXIT_CLKGATE && d.next_state == SHENG_DISP_STATE_WAKING);
 
     // Stage 1C (SOFT = 2): enter on want_off or system sleep, exit on wake.
     d = sheng_disp_standby_plan(SHENG_DISP_MODE_SOFT, SHENG_DISP_STATE_AWAKE, 1, 0, 0u);
@@ -143,6 +168,13 @@ static void test_standby_fsm_and_formatter(void)
     a.dsi[0].ctrl = 0x1f3u;
     a.dsi[1].hw_version = 0x20070000u;
     a.dsi[1].ctrl = 0x1f3u;
+    a.fsm_state = SHENG_DISP_STATE_ASLEEP;
+    a.clocks_gated = 1u;
+    a.sleeps = 3u;
+    a.wakes = 2u;
+    a.dcs_tx_ok = 10u;
+    a.dma_pa = 0xbab01000u;
+    a.saved_cbcr_mask = 0x5ffu;
 
     char buf[256];
     CHECK(sheng_disp_standby_format_row(&a, 0u, buf, sizeof buf) > 0u);
@@ -153,7 +185,10 @@ static void test_standby_fsm_and_formatter(void)
     CHECK(strstr(buf, "[disp dsi0] ver=0x20070000 ctrl=0x1f3") != NULL);
     CHECK(sheng_disp_standby_format_row(&a, 3u, buf, sizeof buf) > 0u);
     CHECK(strstr(buf, "[disp dsi1] ver=0x20070000 ctrl=0x1f3") != NULL);
-    CHECK(sheng_disp_standby_format_row(&a, 4u, buf, sizeof buf) == 0u);
+    CHECK(sheng_disp_standby_format_row(&a, 4u, buf, sizeof buf) > 0u);
+    CHECK(strstr(buf, "[disp pm] fsm=2 gated=1 slp=3 wk=2 dcs=10/0") != NULL);
+    CHECK(strstr(buf, "dma=0xbab01000 cbcr=0x5ff") != NULL);
+    CHECK(sheng_disp_standby_format_row(&a, 5u, buf, sizeof buf) == 0u);
 
     // Tiny buffer must stay NUL-terminated and never overflow.
     char tiny[12];

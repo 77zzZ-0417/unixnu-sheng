@@ -40,27 +40,45 @@ for forbidden in ('0x09', 'LCD_BIAS'):
     if forbidden in bl_src:
         raise SystemExit(f'FAIL: AppleARMBacklight.cpp must NOT touch LCD_BIAS ({forbidden!r})')
 
-# Verify ShengDisplayStandby.cpp Stage 1B stays strictly read-only (zero MMIO writes).
+# Verify ShengDisplayStandby.cpp Stage 1C/1D wiring and TDDI safety invariants.
 standby_src = (PACKAGE / 'ShengDisplayStandby.cpp').read_text()
 for marker in ('disp-standby', 'SHENG_DISP_MODE_AUDIT', 'sheng_disp_mmio_clocks_ready',
-               'sheng_display_standby_probe', 'sheng_display_standby_diag_row'):
+               'sheng_display_standby_probe', 'sheng_display_standby_diag_row',
+               'sheng_display_standby_control', 'sheng_display_standby_notify',
+               'sheng_display_standby_wait_awake', 'sheng_display_standby_sleep_quiesce',
+               'sheng_display_standby_wake_async', 'sheng_disp_dma_pa_valid',
+               'SHENG_MIPI_DCS_SET_DISPLAY_OFF', 'SHENG_MIPI_DCS_ENTER_SLEEP_MODE',
+               'SHENG_MIPI_DCS_EXIT_SLEEP_MODE', 'SHENG_MIPI_DCS_SET_DISPLAY_ON',
+               'sheng_touch_post_display_wake', 'gStandbyWaitNeeded'):
     if marker not in standby_src:
         raise SystemExit(f'FAIL: ShengDisplayStandby.cpp missing {marker!r}')
-if 'wr32' in standby_src:
-    raise SystemExit('FAIL: ShengDisplayStandby.cpp Stage 1B must stay strictly read-only (found wr32)')
+for forbidden in ('TLMM_BASE', '0x09', 'LCD_BIAS'):
+    if forbidden in standby_src:
+        raise SystemExit(f'FAIL: ShengDisplayStandby.cpp must NOT touch TDDI reset/bias ({forbidden!r})')
 
-# Verify BootDiagExport.c, LegacyDisplayProbe.cpp, and build-gop-legacy-display-27.py wiring.
+# Verify BootDiagExport.c, LegacyDisplayProbe.cpp, ShengSleep.cpp, TouchProbe.cpp, and builder wiring.
 export_src = (PACKAGE / 'BootDiagExport.c').read_text()
 for marker in ('unixnu_panel_off_park', 'sheng_cpufreq_panel_off_park_control',
+               'unixnu_disp_standby', 'sheng_display_standby_control',
                'native_backlight_bl_en', 'sheng_display_standby_diag_row'):
     if marker not in export_src:
         raise SystemExit(f'FAIL: BootDiagExport.c missing {marker!r}')
-if 'unixnu_panel_off_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,' not in export_src:
-    raise SystemExit('FAIL: kern.unixnu_panel_off_park must be root-only RW (no CTLFLAG_ANYBODY)')
+for sysctl_name in ('unixnu_panel_off_park', 'unixnu_disp_standby'):
+    if f'{sysctl_name}, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,' not in export_src:
+        raise SystemExit(f'FAIL: kern.{sysctl_name} must be root-only RW (no CTLFLAG_ANYBODY)')
 
 probe_src = (PACKAGE / 'LegacyDisplayProbe.cpp').read_text()
 if 'sheng_display_standby_probe' not in probe_src:
     raise SystemExit('FAIL: LegacyDisplayProbe.cpp missing sheng_display_standby_probe')
+
+sleep_src = (PACKAGE / 'ShengSleep.cpp').read_text()
+for marker in ('sheng_display_standby_sleep_quiesce', 'sheng_display_standby_wake_async'):
+    if marker not in sleep_src:
+        raise SystemExit(f'FAIL: ShengSleep.cpp missing {marker!r}')
+
+touch_src = (PACKAGE / 'TouchProbe.cpp').read_text()
+if 'sheng_touch_post_display_wake' not in touch_src:
+    raise SystemExit('FAIL: TouchProbe.cpp missing sheng_touch_post_display_wake')
 
 builder_src = (ROOT / 'scripts/build-gop-legacy-display-27.py').read_text()
 for marker in ("'ShengDisplayStandby'", "'ShengDisplayStandby.cpp'", "'ShengDisplayStandby.h'"):

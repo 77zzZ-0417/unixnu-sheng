@@ -637,6 +637,22 @@ static const char d_panel_off_park[] BDE_DC = "Panel-off scheduler core-parking 
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_off_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_panel_off_park, "I", d_panel_off_park);
 
+extern int sheng_display_standby_control(int set, int value) __attribute__((weak_import));
+static int unixnu_disp_standby SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_display_standby_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_display_standby_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_display_standby_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_disp_standby[] BDE_DC = "Opt-in display pipeline standby mode (0=off, 1=audit, 2=soft, 3=clkgate)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_standby, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_disp_standby, "I", d_disp_standby);
+
 static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&sheng_charge_limit_pct) return ENOTSUP;
@@ -1287,7 +1303,7 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
   if (&sheng_display_standby_diag_row) {
     char drow[256];
     static const char f_drow[] BL_DC_STR = "%s\n";
-    for (unsigned di = 0; di < 4; ++di) {
+    for (unsigned di = 0; di < 5; ++di) {
       if (!sheng_display_standby_diag_row(di, drow, sizeof drow)) break;
       DD_PUT(f_drow, drow);
     }
