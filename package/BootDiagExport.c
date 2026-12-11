@@ -1185,6 +1185,8 @@ extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
+extern volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));
+extern volatile int32_t boot_reset_wdt_sleep[3] __attribute__((weak_import));
 extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
 extern unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 extern void native_ufs_stats_text(char *, size_t) __attribute__((weak_import));
@@ -1372,6 +1374,13 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile int32_t *bs = &native_buttons_stats ? native_buttons_stats : NULL;
     DD_PUT(f_slp, sheng_sleep_stats[0], sheng_sleep_stats[1], sheng_sleep_stats[2], sheng_sleep_stats[3],
            sheng_sleep_stats[6], sheng_sleep_stats[7], bs ? bs[0] : 0, bs ? bs[1] : 0, bs ? bs[2] : 0);
+  }
+  if (&armcpu_sleep_deep && armcpu_sleep_deep[0] != 0u) {
+    static const char f_sdp[] BL_DC_STR =
+      "[sleep psci] state=0x%x att=%u pd=%u inl=%u err=%u rc=%d tick_refused=%u src=%u wdt_off=%d wdt_on=%d wdt_rc=%d\n";
+    const volatile int32_t *ws = &boot_reset_wdt_sleep ? boot_reset_wdt_sleep : NULL;
+    DD_PUT(f_sdp, armcpu_sleep_deep[0], armcpu_sleep_deep[1], armcpu_sleep_deep[2], armcpu_sleep_deep[3], armcpu_sleep_deep[4],
+           (int32_t)armcpu_sleep_deep[5], armcpu_sleep_deep[6], armcpu_sleep_deep[7], ws ? ws[0] : 0, ws ? ws[1] : 0, ws ? ws[2] : 0);
   }
   if (&armcpu_stats_row) {
     char crow[256];
