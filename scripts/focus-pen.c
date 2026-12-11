@@ -16,6 +16,7 @@
 #include <mach/mach_time.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include "pen/FocusPenKeymap.h"
 
@@ -218,7 +219,11 @@ int main(void) {
     pollKernelTelemetry();
     publishStatus(true);
     while (!stopping) {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, attachedDevices ? 0.25 : 1.0, false);
+        struct timespec ts = {0, 0};
+        if (attachedDevices) { ts.tv_sec = 0; ts.tv_nsec = 250000000L; }
+        else { ts.tv_sec = 1; ts.tv_nsec = 0; }
+        nanosleep(&ts, NULL);
+        if (stopping) break;
         pollKernelTelemetry();
         const uint64_t now = nowMs();
         updateKeymaps(now);
