@@ -23,6 +23,8 @@ extern "C" {
 #include "QcomTeeWire.h"
 #include "ShengFingerprint.h"
 #include "ShengScm.h"
+#include "ShengPowerBus.h"
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 int sheng_fw_open(const char *path, void **handle, uint64_t *size) __attribute__((weak_import));
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
 void sheng_fw_close(void *handle) __attribute__((weak_import));
@@ -165,6 +167,8 @@ struct FpHw {
     QcomRpmhResource rail;
     QcomRscLayout layout;
     bool railFound;
+    uint32_t activeClients;
+    bool ready;
     ShengFpState state;
     DmaBuf qseeIn, qseeOut, qseeCmd, rpmbBuf;
     uint8_t *rpmbScratch;
@@ -715,15 +719,28 @@ int sendKmCmdLocked(const uint8_t *req, uint32_t reqBytes, uint8_t *rsp, uint32_
     return 0;
 }
 
+volatile uint32_t gFpIdlePower = 0u;
+int ensureFpPowerLocked(bool wantOn);
 errno_t fpCtlConnect(kern_ctl_ref, sockaddr_ctl *, void **unitinfo) {
     auto *c = static_cast<FpCtlClient *>(IOMallocData(sizeof(FpCtlClient)));
     if (!c) return ENOMEM;
     c->taSel = SHENG_FP_TA_SEL_FPC;
     *unitinfo = c;
+    if (gFp.cmdLock) {
+        IOLockLock(gFp.cmdLock);
+        ++gFp.activeClients;
+        if (gFp.ready) (void)ensureFpPowerLocked(true);
+        IOLockUnlock(gFp.cmdLock);
+    }
     return 0;
 }
 
 errno_t fpCtlDisconnect(kern_ctl_ref, uint32_t, void *unitinfo) {
+    if (gFp.cmdLock) {
+        IOLockLock(gFp.cmdLock);
+        if (gFp.activeClients > 0u) --gFp.activeClients;
+        IOLockUnlock(gFp.cmdLock);
+    }
     if (unitinfo) IOFreeData(unitinfo, sizeof(FpCtlClient));
     return 0;
 }
@@ -987,6 +1004,10 @@ void fpThread(void *, wait_result_t) {
     // Bring up the Qualcomm QSEE TrustZone channel (SHMBridge -> clientEnv -> CAppLoader -> fpcsheng.mbn).
     probeQseeChannel();
     fpCtlRegister();
+    gFp.ready = true;
+    unsigned idlePow = 0u;
+    PE_parse_boot_argn("fp-idle-power", &idlePow, sizeof idlePow);
+    __atomic_store_n(&gFpIdlePower, idlePow != 0u ? 1u : 0u, __ATOMIC_RELEASE);
     char line[256];
     if (sheng_fp_format_status(&gFp.state, line, sizeof line) > 0)
         IOLog("[fingerprint] ready: %s\n", line);
@@ -995,22 +1016,60 @@ void fpThread(void *, wait_result_t) {
         uint32_t lvl = 0;
         bool edge = false;
         uint32_t edges = 0;
+        uint32_t sleepMs = 200u;
+        const int panelOff = (&native_legacy_panel_off &&
+            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+        const int idleMode = __atomic_load_n(&gFpIdlePower, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
         if (gFp.cmdLock) IOLockLock(gFp.cmdLock);
-        if (hwIrqRead(&gFp, &lvl) == 0 && sheng_fp_observe_irq(&gFp.state, lvl, nowMs())) {
+        const bool wantOn = sheng_fp_want_rail_on(idleMode, gFp.activeClients) != 0;
+        (void)ensureFpPowerLocked(wantOn);
+        if (gFp.state.powered && hwIrqRead(&gFp, &lvl) == 0 && sheng_fp_observe_irq(&gFp.state, lvl, nowMs())) {
             syncStats();
             edge = true;
             edges = gFp.state.irq_edges;
         }
+        sleepMs = sheng_fp_poll_ms(gFp.state.powered ? 1 : 0, gFp.activeClients, panelOff);
         if (gFp.cmdLock) IOLockUnlock(gFp.cmdLock);
         if (edge) IOLog("[fingerprint] irq edge=%u\n", edges);
-        IOSleep(50);
+        IOSleep(sleepMs);
     }
+}
+int ensureFpPowerLocked(bool wantOn) {
+    if (!gFp.railFound || !gFp.rst.va) return -1;
+    if (wantOn && !gFp.state.powered) {
+        const ShengFpIo io = {&gFp, hwRailSet, hwResetSet, hwIrqRead, hwDelayMs};
+        ShengFpStep steps[8];
+        const unsigned n = sheng_fp_power_on_program(steps);
+        const int rc = sheng_fp_run(&io, &gFp.state, steps, n);
+        syncStats();
+        return rc;
+    }
+    if (!wantOn && gFp.state.powered) {
+        hwResetSet(&gFp, 0u);
+        IOSleep(1);
+        hwRailSet(&gFp, SHENG_FP_SUPPLY_MV, 0u);
+        gFp.state.powered = 0u;
+        syncStats();
+    }
+    return 0;
 }
 
 }  // namespace
 
 extern "C" int sheng_fp_status_text(char *out, size_t cap) {
     return sheng_fp_format_status(&gFp.state, out, cap);
+}
+
+extern "C" int sheng_fp_power_control(int set, int value) {
+    if (!gFp.ready || !gFp.cmdLock) return -1;
+    if (!set) return (int)__atomic_load_n(&gFpIdlePower, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 1) return -2;
+    __atomic_store_n(&gFpIdlePower, (uint32_t)value, __ATOMIC_RELEASE);
+    IOLockLock(gFp.cmdLock);
+    const bool wantOn = sheng_fp_want_rail_on(value, gFp.activeClients) != 0;
+    (void)ensureFpPowerLocked(wantOn);
+    IOLockUnlock(gFp.cmdLock);
+    return 0;
 }
 
 extern "C" void sheng_fingerprint_probe(void) {
