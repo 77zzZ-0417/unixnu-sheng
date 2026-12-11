@@ -366,11 +366,42 @@ static inline uint32_t sheng_anti_lmh_cap_khz(
 
 /* Automatic PMIC thermal charging-bypass policy (via Xiaomi XM_PROP_SMART_CHG 0x70).
  * Manual user_limit_pct (> 0) always takes precedence and clears automatic bypass state.
- * Otherwise, when on external power with SoC >= 60% and max SoC temp >= 80 C, returns 60%
- * (SHENG_BATTMGR_CHARGE_LIMIT_MIN, constant to avoid GLINK chatter) so PMIC halts 90 W fast
- * charge pumps and powers VSYS directly from the adapter across the full 60..100% high-heat
- * fast-charge band while leaving normal desktop 90 W charging (< 75 C) uninterrupted;
- * exits with 10 C / 2% hysteresis when SoC < 58% or temp < 70 C. */
+ * Screen-off (panel_off != 0) and system sleep (sleeping != 0) ALWAYS immediately clear
+ * automatic bypass so screen-off and true-sleep fast charging (90 W / 120 W) run uninterrupted.
+ * While screen-on & awake, only engages during sustained active GPU render (>= 85 C) or
+ * extreme SoC thermal emergency (>= 95 C) when SoC >= 60%, preventing brief desktop/Spotlight
+ * CPU spikes (80..90 C) from oscillating fast-charge wattage. */
+static inline uint32_t sheng_battery_thermal_bypass_update_ex(
+    uint8_t *active,
+    int enabled,
+    uint32_t user_limit_pct,
+    int external_connected,
+    int soc_pct,
+    int32_t max_soc_mc,
+    int panel_off,
+    int sleeping,
+    int active_gpu_render)
+{
+    if (!active) return user_limit_pct;
+    if (user_limit_pct != 0u) {
+        *active = 0u;
+        return user_limit_pct;
+    }
+    if (!enabled || !external_connected || soc_pct < 0 || max_soc_mc == THERMAL_NONE ||
+        panel_off != 0 || sleeping != 0) {
+        *active = 0u;
+        return 0u;
+    }
+    const int32_t enter_mc = active_gpu_render ? 85000 : 95000;
+    const int32_t exit_mc  = active_gpu_render ? 75000 : 80000;
+    if (!*active) {
+        if (soc_pct >= 60 && max_soc_mc >= enter_mc) *active = 1u;
+    } else {
+        if (soc_pct < 58 || max_soc_mc < exit_mc) *active = 0u;
+    }
+    return *active ? 60u : 0u;
+}
+
 static inline uint32_t sheng_battery_thermal_bypass_update(
     uint8_t *active,
     int enabled,

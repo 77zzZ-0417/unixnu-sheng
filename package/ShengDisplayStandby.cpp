@@ -24,6 +24,7 @@ int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx, 
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
 bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
+void sheng_battery_charge_limit_refresh(void) __attribute__((weak_import));
 }
 
 static inline void cleanDmaLine(const void *va) {
@@ -944,6 +945,7 @@ extern "C" void sheng_display_standby_notify(bool off) {
             st->offRequestedAt = mach_absolute_time();
             thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
         }
+        if (&sheng_battery_charge_limit_refresh) sheng_battery_charge_limit_refresh();
     } else {
         st->wantOff = false;
         st->offRequestedAt = 0;

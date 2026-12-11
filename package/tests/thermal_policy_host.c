@@ -495,6 +495,18 @@ static void test_battery_thermal_bypass_policy(void)
     assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 57, 82000) == 0u && active == 0u);
     assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 75, 82000) == 60u && active == 1u);
     assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 0, 75, 82000) == 0u && active == 0u);
+
+    /* Extended policy: never pauses fast charging on desktop < 95 C bursts, screen-off, or true sleep. */
+    active = 0u;
+    assert(sheng_battery_thermal_bypass_update_ex(&active, 1, 0u, 1, 75, 92000, 0, 0, 0) == 0u && active == 0u);
+    assert(sheng_battery_thermal_bypass_update_ex(&active, 1, 0u, 1, 75, 85000, 0, 0, 1) == 60u && active == 1u);
+    /* Screen-off immediately clears active gaming bypass for full-speed charging. */
+    assert(sheng_battery_thermal_bypass_update_ex(&active, 1, 0u, 1, 75, 90000, 1, 0, 1) == 0u && active == 0u);
+    /* True sleep immediately clears active bypass for full-speed sleep charging. */
+    assert(sheng_battery_thermal_bypass_update_ex(&active, 1, 0u, 1, 75, 96000, 0, 0, 0) == 60u && active == 1u);
+    assert(sheng_battery_thermal_bypass_update_ex(&active, 1, 0u, 1, 75, 96000, 0, 1, 0) == 0u && active == 0u);
+    /* Manual user charge limit still overrides even during screen-off / sleep. */
+    assert(sheng_battery_thermal_bypass_update_ex(&active, 1, 80u, 1, 75, 40000, 1, 1, 0) == 80u && active == 0u);
 }
 
 static void test_anti_lmh_soft_cap(void)
