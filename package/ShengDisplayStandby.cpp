@@ -55,6 +55,7 @@ struct StandbyState {
     uint32_t savedDsiLaneCtrl[2];
     uint32_t savedDsiVidCfg0[2];
     uint32_t savedBaseVp;
+    uint32_t savedBaseHsync;
     uint32_t savedCbcrMask;
 
     // Worker coordination (protected by lock; thread_wakeup on &workEvent / &awakeEvent).
@@ -265,6 +266,7 @@ bool captureBaselineIfNeeded(StandbyState *st) {
     }
     st->savedCbcrMask = cbcrMask;
     st->savedBaseVp = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_VSYNC_PERIOD_F0);
+    st->savedBaseHsync = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_HSYNC_CTL);
     st->audit.saved_cbcr_mask = cbcrMask;
     st->baselineSaved = true;
     return true;
@@ -488,10 +490,11 @@ void applyDfpsHw(StandbyState *st, bool enableLow) {
     if (!st || st->clocksGated || !st->mdp.va || !st->dsi[0].va || !st->dsi[1].va) return;
     if (enableLow == st->dfpsActive) return;
     if (!captureBaselineIfNeeded(st)) return;
-    const uint32_t avrVtot = sheng_disp_dfps_avr_vtotal(st->savedBaseVp);
+    const uint32_t baseLines = sheng_disp_dfps_base_vtotal_lines(st->savedBaseHsync, st->savedBaseVp);
+    const uint32_t avrVtot = sheng_disp_dfps_avr_vtotal(st->savedBaseHsync, st->savedBaseVp);
     if (enableLow) {
         if (avrVtot == 0u) return;
-        // Enable AVR support in Dual-DSI VID_CFG0 bit 29, then configure INTF_1/INTF_2 AVR continuous 60 Hz.
+        // Enable AVR support in Dual-DSI VID_CFG0 bit 29, then configure INTF_1/INTF_2 AVR continuous 60.3 Hz.
         for (unsigned i = 0; i < 2; ++i) {
             wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_VID_CFG0),
                  st->savedDsiVidCfg0[i] | SHENG_DSI_VID_CFG0_AVR_EN);
@@ -506,11 +509,12 @@ void applyDfpsHw(StandbyState *st, bool enableLow) {
         __atomic_store_n(&st->dfpsHwActive, 1u, __ATOMIC_RELEASE);
         ++st->audit.dfps_enters;
     } else {
-        // Clear AVR enable and pulse AVR_TRIGGER so any extended blanking exits immediately to 120.6 Hz.
+        // Restore base vtotal + pulse AVR_TRIGGER while AVR is enabled so any extended blanking exits immediately to 120.6 Hz, then disable AVR.
         const uint32_t intfs[2] = {SHENG_DISP_INTF1_OFF, SHENG_DISP_INTF2_OFF};
         for (unsigned i = 0; i < 2; ++i) {
-            wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_CONTROL, 0u);
+            if (baseLines != 0u) wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_VTOTAL, baseLines);
             wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_TRIGGER, 1u);
+            wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_CONTROL, 0u);
         }
         for (unsigned i = 0; i < 2; ++i) {
             wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_VID_CFG0), st->savedDsiVidCfg0[i]);

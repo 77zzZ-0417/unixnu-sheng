@@ -203,11 +203,13 @@ static void test_standby_fsm_and_formatter(void)
 
 static void test_dfps_and_vblank_constants(void)
 {
-    // Live sheng NT36532E 120 Hz vsync_period = 2198 * 752 = 1652896 -> 60 Hz AVR vtotal = 3305792.
-    CHECK(sheng_disp_dfps_avr_vtotal(1652896u) == 3305792u);
-    CHECK(sheng_disp_dfps_avr_vtotal(0u) == 0u);
-    CHECK(sheng_disp_dfps_avr_vtotal(999999u) == 0u);
-    CHECK(sheng_disp_dfps_avr_vtotal(4000001u) == 0u);
+    // Live sheng NT36532E 120.6 Hz: hsync_ctl=0x02f00002 (752 pclk/line), vp=1652896 -> 2198 lines -> 60.3 Hz AVR vtotal = 4396 lines.
+    CHECK(sheng_disp_dfps_base_vtotal_lines(0x02f00002u, 1652896u) == 2198u);
+    CHECK(sheng_disp_dfps_avr_vtotal(0x02f00002u, 1652896u) == 4396u);
+    CHECK(sheng_disp_dfps_avr_vtotal(0u, 1652896u) == 0u);
+    CHECK(sheng_disp_dfps_avr_vtotal(0x02f00002u, 0u) == 0u);
+    CHECK(sheng_disp_dfps_avr_vtotal(0x02f00002u, 499999u) == 0u);
+    CHECK(sheng_disp_dfps_avr_vtotal(0x02f00002u, 8000001u) == 0u);
     CHECK(SHENG_DISP_MDSS_GIC_INTID == 115u);
     CHECK(SHENG_DISP_MDP_IRQ_INTF1_VSYNC == (1u << 27));
     CHECK(SHENG_DSI_VID_CFG0_AVR_EN == (1u << 29));

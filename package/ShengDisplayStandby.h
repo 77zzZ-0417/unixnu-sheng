@@ -348,11 +348,23 @@ enum sheng_disp_dfps_mode {
 
 #define SHENG_DISP_DFPS_IDLE_MS 1000u
 
-static inline uint32_t sheng_disp_dfps_avr_vtotal(uint32_t base_vsync_period)
+static inline uint32_t sheng_disp_dfps_base_vtotal_lines(uint32_t hsync_ctl, uint32_t base_vsync_period)
 {
-    // Guard against unexpected timings; live sheng NT36532E 120 Hz reads 1,652,896 (= 2198 * 752).
-    if (base_vsync_period < 1000000u || base_vsync_period > 4000000u) return 0u;
-    return base_vsync_period * 2u;
+    const uint32_t hsync_period = (hsync_ctl >> 16) & 0xffffu;
+    if (hsync_period < 256u || hsync_period > 4096u) return 0u;
+    if (base_vsync_period < 500000u || base_vsync_period > 8000000u) return 0u;
+    const uint32_t lines = base_vsync_period / hsync_period;
+    if (lines < 512u || lines > 8192u) return 0u;
+    return lines;
+}
+
+static inline uint32_t sheng_disp_dfps_avr_vtotal(uint32_t hsync_ctl, uint32_t base_vsync_period)
+{
+    // Live sheng NT36532E 120.6 Hz: hsync_ctl=0x02f00002 (752 pclk/line), vp=1652896 -> 2198 lines.
+    // INTF_AVR_VTOTAL takes scanlines (NOT pixel clocks): 60.3 Hz = 2 * 2198 = 4396 lines.
+    const uint32_t base_lines = sheng_disp_dfps_base_vtotal_lines(hsync_ctl, base_vsync_period);
+    if (base_lines == 0u || base_lines > 8192u) return 0u;
+    return base_lines * 2u;
 }
 
 static inline int sheng_disp_dfps_want_low(
