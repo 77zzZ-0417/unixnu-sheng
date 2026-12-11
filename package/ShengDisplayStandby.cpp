@@ -34,6 +34,7 @@ struct StandbyState {
     Region dispCc;
     Region mdp;
     Region dsi[2];
+    Region dmaRegion;
     IOBufferMemoryDescriptor *dmaDesc;
     uint32_t *dmaBuf;
     uint64_t dmaPa;
@@ -67,9 +68,9 @@ struct StandbyState {
 StandbyState *volatile gState;
 volatile uint32_t gStandbyWaitNeeded;
 
-bool mapRegion(Region &r, uint64_t base, uint64_t size) {
+bool mapRegion(Region &r, uint64_t base, uint64_t size, IOOptionBits cache = kIOMapInhibitCache) {
     IODeviceMemory *mem = IODeviceMemory::withRange(base, size);
-    r.map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    r.map = mem ? mem->map(kIOMapAnywhere | cache) : nullptr;
     if (mem) mem->release();
     r.va = r.map ? static_cast<uintptr_t>(r.map->getVirtualAddress()) : 0;
     return r.va != 0;
@@ -91,7 +92,24 @@ uint64_t elapsedUs(uint64_t startAbs) {
     return ns / 1000ull;
 }
 
+// Dedicated 4 KiB low-DRAM page inside the UEFI conventional gap 0xCCF80000..0xD8000000 right above
+// AudioProbe's 64 KiB kLowBuffer (0xd0000000..0xd000ffff), reserved in board.toml owned_memory_outside_reserved
+// and 1:1 identity-mapped in the MDSS SMMU (dpuEnable l1[3] = 0xc0000000) as well as SMMU bypass.
+constexpr uint64_t kLowCmdDmaPa = 0xd0010000ULL;
+
 bool allocateDmaBuffer(StandbyState *st) {
+    uint64_t lowPa = kLowCmdDmaPa;
+    PE_parse_boot_argn("disp-standby-pa", &lowPa, sizeof lowPa);
+    if (lowPa != 0 && sheng_disp_dma_pa_valid(lowPa, 4096u) &&
+        mapRegion(st->dmaRegion, lowPa, 4096u, kIOMapWriteCombineCache)) {
+        void *va = reinterpret_cast<void *>(st->dmaRegion.va);
+        bzero(va, 64u);
+        cleanDmaLine(va);
+        st->dmaBuf = static_cast<uint32_t *>(va);
+        st->dmaPa = lowPa;
+        st->audit.dma_pa = static_cast<uint32_t>(lowPa);
+        return true;
+    }
     IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task,
         static_cast<IOOptionBits>(kIODirectionOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
