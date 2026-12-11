@@ -177,6 +177,49 @@ static inline uint32_t sheng_mem_bcm_want_tier_ex(
     return mid ? 1u : 0u;
 }
 
+/* Wave B2 (bright_save=2) desktop-compositing classifier. Plain `framing` fires on any two GPU submits
+ * within 64 ms, which includes WindowServer compositing a clock, a progress bar or a scrolling list.
+ * Under B1 that alone forced DDR tier 2 (68.8 GB/s + ACV perfmode) and the top L3 level for 300 ms
+ * after every submit. Compositing is "desktop" when no sustained render workload is running
+ * (render_framing, see ThermalPolicy.h), no HID boost is live, the GPU is under 40% busy and no
+ * CPU is at 70% or more; games, touch/trackpad interaction and heavy UI keep the B1 behaviour. */
+#define SHENG_CPUFREQ_BRIGHT_SAVE_MAX 2u
+static inline int sheng_cpufreq_desktop_compose(
+    uint32_t bright_save,
+    int framing,
+    int render_framing,
+    int boost,
+    uint32_t gpu_busy_pm,
+    uint32_t max_busy_pm)
+{
+    return (bright_save >= 2u && framing && !render_framing && !boost &&
+            gpu_busy_pm < 400u && max_busy_pm < 700u) ? 1 : 0;
+}
+
+/* Wave B2 DDR vote: desktop compositing takes the B1 desktop debounce path with a tier-1 floor
+ * (34.4 GB/s, several times what 3K at 120 Hz compositing reads and writes) and the 240 ms
+ * desktop release hold; two consecutive heavy CPU windows still reach tier 2. A GPU that is
+ * starved shows up as >= 40% busy, which ends desktop_compose and restores tier 2 at once. */
+static inline uint32_t sheng_mem_bcm_want_tier_b2(
+    uint8_t *hi_streak,
+    uint32_t bright_save,
+    int framing,
+    int render_framing,
+    int has_gpu_render,
+    int desktop_compose,
+    uint64_t busy1,
+    uint64_t busy2,
+    uint32_t sum_busy_pm,
+    uint64_t *down_hold_ns_out)
+{
+    if (desktop_compose) {
+        const uint32_t t = sheng_mem_bcm_want_tier_ex(hi_streak, 1u, 0, 0, busy1, busy2, sum_busy_pm, down_hold_ns_out);
+        return t < 1u ? 1u : t;
+    }
+    return sheng_mem_bcm_want_tier_ex(hi_streak, bright_save, framing, (has_gpu_render || render_framing) ? 1 : 0,
+                                      busy1, busy2, sum_busy_pm, down_hold_ns_out);
+}
+
 static inline sheng_cpufreq_policy sheng_cpufreq_compute_policy_ex(
     uint32_t power_mode,
     uint32_t panel_off,
@@ -362,6 +405,29 @@ static inline unsigned sheng_cpufreq_l3_target_index_ex(
     }
     if (max_busy_pm < 150u && gpu_busy_pm < 30u) return 0u;
     return top / 3u;
+}
+
+/* Wave B2 L3 target: desktop compositing (sheng_cpufreq_desktop_compose) under the AUTO L3_MAX mode
+ * runs L3 at half of the table, or two thirds with a CPU at >= 35%, instead of the top level;
+ * every other case is sheng_cpufreq_l3_target_index_ex. */
+static inline unsigned sheng_cpufreq_l3_target_index_b2(
+    unsigned l3_count,
+    uint8_t l3_mode,
+    uint32_t max_busy_pm,
+    int framing,
+    int boost,
+    uint32_t gpu_busy_pm,
+    int idle_l3_save,
+    int idle_quiet,
+    int desktop_compose)
+{
+    if (!l3_count) return 0u;
+    if (desktop_compose && l3_mode >= SHENG_CPUFREQ_L3_MAX) {
+        const unsigned top = l3_count - 1u;
+        return max_busy_pm >= 350u ? (top * 2u) / 3u : top / 2u;
+    }
+    return sheng_cpufreq_l3_target_index_ex(l3_count, l3_mode, max_busy_pm, framing, boost,
+                                            gpu_busy_pm, idle_l3_save, idle_quiet);
 }
 
 typedef struct {

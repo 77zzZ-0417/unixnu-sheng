@@ -665,7 +665,7 @@ static int unixnu_bright_save SYSCTL_HANDLER_ARGS {
   if (error || !req->newptr) return error;
   return sheng_cpufreq_bright_save_control(1, value) < 0 ? EINVAL : 0;
 }
-static const char d_bright_save[] BDE_DC = "Wave B1 bright-screen CPU/DDR/GPU idle power saver (0=off, 1=on)";
+static const char d_bright_save[] BDE_DC = "Bright-screen CPU/DDR/GPU idle power saver (0=off, 1=Wave B1, 2=B1 + desktop-compositing DDR/L3 save)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_bright_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_bright_save, "I", d_bright_save);
 

@@ -2784,8 +2784,48 @@ static int brightSavePolicyTest() {
     gMode = 4;
     CHECK(sheng_cpufreq_bright_save_control(1, 0) == 0 && sheng_cpufreq_bright_save_control(0, 0) == 0);
     CHECK(sheng_cpufreq_bright_save_control(1, 1) == 0 && sheng_cpufreq_bright_save_control(0, 0) == 1);
-    CHECK(sheng_cpufreq_bright_save_control(1, 2) == -2 && sheng_cpufreq_bright_save_control(1, -1) == -2);
+    CHECK(sheng_cpufreq_bright_save_control(1, 2) == 0 && sheng_cpufreq_bright_save_control(0, 0) == 2);
+    CHECK(sheng_cpufreq_bright_save_control(1, 3) == -2 && sheng_cpufreq_bright_save_control(1, -1) == -2);
+    CHECK(sheng_cpufreq_bright_save_control(1, 1) == 0);
     gMode = 0;
+    return 0;
+}
+
+static int desktopComposeSaveTest() {
+    // Wave B2 (bright_save=2): WindowServer/UI compositing (framing without a sustained render workload, light GPU,
+    // no HID boost) no longer forces DDR tier 2 + ACV perfmode or the top L3 level.
+    // 1. Classifier.
+    CHECK(sheng_cpufreq_desktop_compose(2u, 1, 0, 0, 120u, 300u) == 1);
+    CHECK(sheng_cpufreq_desktop_compose(1u, 1, 0, 0, 120u, 300u) == 0);   // Wave B1 only: unchanged
+    CHECK(sheng_cpufreq_desktop_compose(0u, 1, 0, 0, 120u, 300u) == 0);
+    CHECK(sheng_cpufreq_desktop_compose(2u, 0, 0, 0, 0u, 10u) == 0);      // not framing: the B1 paths already apply
+    CHECK(sheng_cpufreq_desktop_compose(2u, 1, 1, 0, 120u, 300u) == 0);   // sustained render workload (game)
+    CHECK(sheng_cpufreq_desktop_compose(2u, 1, 0, 1, 120u, 300u) == 0);   // HID boost: keep full bandwidth
+    CHECK(sheng_cpufreq_desktop_compose(2u, 1, 0, 0, 400u, 300u) == 0);   // GPU >= 40% busy
+    CHECK(sheng_cpufreq_desktop_compose(2u, 1, 0, 0, 399u, 699u) == 1);
+    CHECK(sheng_cpufreq_desktop_compose(2u, 1, 0, 0, 120u, 700u) == 0);   // a CPU >= 70% busy
+
+    // 2. DDR: desktop compositing holds tier 1 (34.4 GB/s) with the 240 ms desktop release hold; two heavy
+    //    CPU windows still reach tier 2; everything else keeps the B1 behaviour.
+    uint8_t hi = 0; uint64_t holdNs = 0;
+    CHECK(sheng_mem_bcm_want_tier_b2(&hi, 2u, 1, 0, 0, 1, 40ull, 10ull, 80u, &holdNs) == 1u && holdNs == 240000000ull);
+    CHECK(sheng_mem_bcm_want_tier_b2(&hi, 2u, 1, 0, 0, 1, 520ull, 10ull, 700u, &holdNs) == 1u);
+    CHECK(sheng_mem_bcm_want_tier_b2(&hi, 2u, 1, 0, 0, 1, 750ull, 10ull, 900u, &holdNs) == 1u);
+    CHECK(sheng_mem_bcm_want_tier_b2(&hi, 2u, 1, 0, 0, 1, 750ull, 10ull, 900u, &holdNs) == 2u);
+    hi = 0;
+    CHECK(sheng_mem_bcm_want_tier_b2(&hi, 2u, 1, 1, 1, 0, 40ull, 10ull, 80u, &holdNs) == 2u && holdNs == 960000000ull);
+    CHECK(sheng_mem_bcm_want_tier_b2(&hi, 1u, 1, 0, 0, 0, 40ull, 10ull, 80u, &holdNs) == 2u && holdNs == 960000000ull);
+    CHECK(sheng_mem_bcm_want_tier_b2(&hi, 2u, 0, 0, 0, 0, 40ull, 10ull, 80u, &holdNs) == 0u && holdNs == 240000000ull);
+
+    // 3. L3: desktop compositing drops to half of the table (two thirds under a >= 35% CPU), never below the
+    //    quiet-desktop choice; non-desktop cases are unchanged.
+    const unsigned n = 13u, top = n - 1u;
+    CHECK(sheng_cpufreq_l3_target_index_b2(n, SHENG_CPUFREQ_L3_MAX, 100u, 1, 0, 120u, 1, 0, 1) == top / 2u);
+    CHECK(sheng_cpufreq_l3_target_index_b2(n, SHENG_CPUFREQ_L3_MAX, 400u, 1, 0, 120u, 1, 0, 1) == (top * 2u) / 3u);
+    CHECK(sheng_cpufreq_l3_target_index_b2(n, SHENG_CPUFREQ_L3_MAX, 100u, 1, 0, 120u, 1, 0, 0) == top);
+    CHECK(sheng_cpufreq_l3_target_index_b2(n, SHENG_CPUFREQ_L3_MAX, 100u, 0, 0, 10u, 1, 1, 0) == 0u);
+    CHECK(sheng_cpufreq_l3_target_index_b2(n, SHENG_CPUFREQ_L3_MIN, 100u, 1, 0, 120u, 1, 0, 1) == 0u);
+    CHECK(sheng_cpufreq_l3_target_index_b2(0u, SHENG_CPUFREQ_L3_MAX, 100u, 1, 0, 120u, 1, 0, 1) == 0u);
     return 0;
 }
 
@@ -2817,6 +2857,7 @@ int main(int argc, char **argv) {
     else if (scenario == "bright-idle-l3") result = brightIdleL3Test();
     else if (scenario == "panel-off-park") result = panelOffParkTest();
     else if (scenario == "bright-save-policy") result = brightSavePolicyTest();
+    else if (scenario == "desktop-compose-save") result = desktopComposeSaveTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;
