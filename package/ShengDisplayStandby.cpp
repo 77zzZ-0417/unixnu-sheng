@@ -20,7 +20,9 @@
 #include <string.h>
 #include "ShengDisplayStandby.h"
 
-extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+static inline void cleanDmaLine(const void *va) {
+    __asm__ volatile("dc civac, %0\n\tdsb sy" :: "r"(va) : "memory");
+}
 
 namespace {
 struct Region {
@@ -94,14 +96,14 @@ bool allocateDmaBuffer(StandbyState *st) {
         kernel_task,
         static_cast<IOOptionBits>(kIODirectionOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
         4096u,
-        0xffffffffULL);
+        0xffffffffULL & ~UINT64_C(4095));
     if (!desc) return false;
     if (desc->prepare(kIODirectionOut) != kIOReturnSuccess) {
         desc->release();
         return false;
     }
     IOByteCount segLen = 0;
-    const addr64_t pa = desc->getPhysicalSegment(0, &segLen);
+    const addr64_t pa = desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
     void *va = desc->getBytesNoCopy();
     if (!va || segLen < 4096u || !sheng_disp_dma_pa_valid(pa, 4096u)) {
         desc->complete(kIODirectionOut);
@@ -109,8 +111,7 @@ bool allocateDmaBuffer(StandbyState *st) {
         return false;
     }
     bzero(va, 4096u);
-    flush_dcache64(reinterpret_cast<addr64_t>(va), 64u, 0);
-    __asm__ volatile("dsb sy" ::: "memory");
+    cleanDmaLine(va);
     st->dmaDesc = desc;
     st->dmaBuf = static_cast<uint32_t *>(va);
     st->dmaPa = pa;
@@ -221,8 +222,7 @@ bool sendDualDsiDcsShort(StandbyState *st, uint8_t dcsCmd, bool inVideoMode) {
 
     // 1. Pack 4-byte MSM DSI 6G command header word and clean to PoC DRAM.
     st->dmaBuf[0] = sheng_dsi_pack_dcs_short_u32(0u, dcsCmd, 0, 0u, 1);
-    flush_dcache64(reinterpret_cast<addr64_t>(st->dmaBuf), 64u, 0);
-    __asm__ volatile("dsb sy" ::: "memory");
+    cleanDmaLine(st->dmaBuf);
 
     // 2. Ensure LP + FROM_FRAME_BUFFER + CMD_MODE_EN + ENABLE on both links; clear stale CMD_DMA_DONE.
     for (unsigned i = 0; i < 2; ++i) {
