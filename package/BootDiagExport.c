@@ -1189,6 +1189,11 @@ extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
 extern unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 extern void native_ufs_stats_text(char *, size_t) __attribute__((weak_import));
 extern volatile uint32_t native_wifi_aspm[6] __attribute__((weak_import));
+extern volatile uint32_t native_touch_stage_done __attribute__((weak_import));
+extern volatile uint32_t native_touch_frames __attribute__((weak_import));
+extern volatile int native_touch_error __attribute__((weak_import));
+extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
+extern volatile uint32_t native_touch_wake_diag[6] __attribute__((weak_import));
 
 // Live read-only display/GPU telemetry snapshot for SSH 120 Hz A/B benchmarking without rebooting into linux-log.
 // Read with `sysctl -n kern.unixnu_disp_diag` and `sysctl -b kern.unixnu_p1disp01 > p1disp01.bin`.
@@ -1404,6 +1409,21 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       static const char f_ufs[] BL_DC_STR = "[ufs] %s\n";
       DD_PUT(f_ufs, urow);
     }
+  }
+  if (&native_touch_stage_done) {
+    static const char f_touch[] BL_DC_STR =
+      "[touch] st=%u fr=%u err=%d irq=%u/%u/%u wake=%u/%u/%u/%u rc=%d fw=0x%x\n";
+    const uint32_t i0 = &native_touch_irq_stats ? native_touch_irq_stats[0] : 0u;
+    const uint32_t i1 = &native_touch_irq_stats ? native_touch_irq_stats[1] : 0u;
+    const uint32_t i2 = &native_touch_irq_stats ? native_touch_irq_stats[2] : 0u;
+    const uint32_t w0 = &native_touch_wake_diag ? native_touch_wake_diag[0] : 0u;
+    const uint32_t w1 = &native_touch_wake_diag ? native_touch_wake_diag[1] : 0u;
+    const uint32_t w2 = &native_touch_wake_diag ? native_touch_wake_diag[2] : 0u;
+    const uint32_t w3 = &native_touch_wake_diag ? native_touch_wake_diag[3] : 0u;
+    const int32_t w4 = &native_touch_wake_diag ? (int32_t)native_touch_wake_diag[4] : 0;
+    const uint32_t w5 = &native_touch_wake_diag ? native_touch_wake_diag[5] : 0u;
+    DD_PUT(f_touch, native_touch_stage_done, &native_touch_frames ? native_touch_frames : 0u,
+           &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5);
   }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
   if (&native_pen_thp_diag) {
