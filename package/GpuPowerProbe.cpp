@@ -364,7 +364,11 @@ uint32_t native_gpu_gx[8];   // vote status, fw error, oob ack polls, gx before,
 // [6] fenced write retries, [7] fenced write failures, [8] IRQ fence timeouts, [9] IFPC pwrup reg count,
 // [10] load-pause transitions, [11] load-resume transitions.
 volatile uint32_t native_gpu_ifpc[12];
+// gpu-acd=1: [0] 1 once the GMU started with ACD, [1] the last AOSS QMP answer (0 taken, -35 mailbox not open yet, -78 no ADSP
+// service), [2] attempts, [3] 1 once the AOP took "{class: gpu, res: acd, val: 1}".
+volatile int32_t native_gpu_acd[4];
 extern volatile uint32_t sheng_bright_save __attribute__((weak_import));
+extern int sheng_aoss_qmp_send(const char *text) __attribute__((weak_import));   // AdspProbe.cpp
 }
 bool gIfpcWanted = false;
 bool gIfpcEnabled = false;
@@ -2767,6 +2771,7 @@ void gpuOn() {
     if (gHeartbeatThread) for (;;) IOSleep(60000);
     heartbeat();
 }
+void notifyAossAcd();
 void gmuColdStart(const gpb_result &r) {
     char row[64];
     native_gpu_power_stage = 0x71;
@@ -2842,8 +2847,30 @@ void gmuColdStart(const gpb_result &r) {
              l.firmware_init_result, l.hfi_status, l.firmware_ready_observed, l.hfi_ready_observed, l.ao_fault_status,
              l.cm3_fault_status, l.reset_verified);
     setRow(7, row);
+    if (status == ShengGmuSuccess && gVoteInputs.enable_acd) notifyAossAcd();
     if (mode() >= 8 && status == ShengGmuSuccess) gpuOn();
     (void)r;
+}
+// AOSS lowers the GX rail's droop margin only when told the GPU runs ACD (Linux a6xx_gmu.c qmp_send; caihong PadA750HfiStartup.inc).
+// Sent once the GMU started with the ACD stages acknowledged, so AOSS never hears "on" for a GMU without ACD. The ADSP thread owns the
+// QMP mailbox; until its probe has opened it this thread retries, for up to a minute. Without the notice ACD keeps the full margin.
+void aossAcdThread(void *, wait_result_t) {
+    static const char kAcdOn[] GP_RO_CONST = "{class: gpu, res: acd, val: 1}";
+    thread_set_thread_name(current_thread(), "gpu acd aoss");
+    for (unsigned i = 0; i < 240; ++i) {
+        native_gpu_acd[2] = native_gpu_acd[2] + 1;
+        const int rc = sheng_aoss_qmp_send(kAcdOn);
+        native_gpu_acd[1] = rc;
+        if (rc == 0) {native_gpu_acd[3] = 1; return;}
+        if (rc != -35 && rc != -16) return;
+        IOSleep(250);
+    }
+}
+void notifyAossAcd() {
+    native_gpu_acd[0] = 1;
+    if (!&sheng_aoss_qmp_send) {native_gpu_acd[1] = -78; return;}
+    thread_t thread;
+    if (kernel_thread_start(aossAcdThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 void gmuPrerequisites(const gpb_result &r) {
     char row[64];

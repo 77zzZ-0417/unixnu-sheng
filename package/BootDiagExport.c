@@ -1186,6 +1186,7 @@ extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 extern volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));
+extern volatile int32_t native_gpu_acd[4] __attribute__((weak_import));
 extern volatile int32_t boot_reset_wdt_sleep[3] __attribute__((weak_import));
 extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
 extern unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
@@ -1374,6 +1375,10 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile int32_t *bs = &native_buttons_stats ? native_buttons_stats : NULL;
     DD_PUT(f_slp, sheng_sleep_stats[0], sheng_sleep_stats[1], sheng_sleep_stats[2], sheng_sleep_stats[3],
            sheng_sleep_stats[6], sheng_sleep_stats[7], bs ? bs[0] : 0, bs ? bs[1] : 0, bs ? bs[2] : 0);
+  }
+  if (&native_gpu_acd && native_gpu_acd[0] != 0) {
+    static const char f_acd[] BL_DC_STR = "[gpu acd] en=%d aoss=%d tries=%d ok=%d\n";
+    DD_PUT(f_acd, native_gpu_acd[0], native_gpu_acd[1], native_gpu_acd[2], native_gpu_acd[3]);
   }
   if (&armcpu_sleep_deep && armcpu_sleep_deep[0] != 0u) {
     static const char f_sdp[] BL_DC_STR =

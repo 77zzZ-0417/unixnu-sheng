@@ -57,7 +57,7 @@ constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kI
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
-constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16;
+constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16, kEvQmp = 32;
 constexpr unsigned kClients = 4, kQueue = 8;
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
@@ -86,6 +86,12 @@ QcomSmemPartition gPart;
 QcomSmp2p gP2p;
 int gStopEntry = -1;
 QcomQmp gQmp;
+// AOSS QMP messages from other drivers (sheng_aoss_qmp_send): this thread owns the mailbox, so it sends them and steps them on the AOP's
+// doorbells. One at a time; callers queue on gQmpReqLock. gQmpReady once the ADSP's own load_state message went through.
+IOLock *gQmpReqLock;
+QcomQmpRequest gQmpReq;
+volatile uint32_t gQmpReqLive;
+volatile uint32_t gQmpReady;
 QcomGlink gGlink;
 bool gGlinkStarted;
 QcomRscLayout gLayout;
@@ -398,8 +404,16 @@ void serviceGlink() {
     if (gGlink.version_agreed && native_adsp_stats[0] >= StReady && native_adsp_stats[0] < StGlink) stage(StGlink);
     if (up && native_adsp_stats[0] >= StGlink) stage(StChannel);
 }
+void serviceQmpRequest() {
+    if (!__atomic_load_n(&gQmpReqLive, __ATOMIC_ACQUIRE)) return;
+    uint64_t timeout = 0;
+    clock_interval_to_absolutetime_interval(1000, kMillisecondScale, &timeout);
+    if (qcom_qmp_request_step(&gQmp, &gQmpReq, mach_absolute_time(), timeout) != QCOM_QMP_REQ_PENDING)
+        __atomic_store_n(&gQmpReqLive, 0u, __ATOMIC_RELEASE);
+}
 void service(uint32_t bits) {
     if (bits & kEvAop) qcom_qmp_step(&gQmp);
+    if (bits & (kEvAop | kEvQmp)) serviceQmpRequest();
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
 }
@@ -561,6 +575,7 @@ bool start() {
         fail(StLoadState, -60); release(dtb); release(adsp); return false;
     }
     stage(StLoadState);
+    __atomic_store_n(&gQmpReady, 1u, __ATOMIC_RELEASE);
 
     // A copy of the command database, held only while the levels are looked up (a static copy would sit in the kernel's __DATA).
     struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
@@ -641,7 +656,8 @@ void adspThread(void *, wait_result_t) {
     for (;;) {
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
-        service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
+        const bool qmp = __atomic_load_n(&gQmpReqLive, __ATOMIC_ACQUIRE) != 0;
+        service(waitEvents(pending || qmp ? 100 : 3600u * 1000u) | (pending ? kEvSend : 0) | (qmp ? kEvQmp : 0));
     }
 }
 }  // namespace
@@ -684,10 +700,30 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
     return 0;
 }
 
+// One AOSS QMP message from another driver, sent by the ADSP thread that owns the mailbox. Blocks up to about 3 s. Returns 0 when the AOP
+// took it, -35 before the ADSP probe opened the channel (or without it), -16 while another caller's message is still in flight, else
+// the QcomQmp refusal or QCOM_QMP_REQ_TIMEOUT.
+extern "C" int sheng_aoss_qmp_send(const char *text) {
+    if (!text || !gQmpReqLock || !__atomic_load_n(&gQmpReady, __ATOMIC_ACQUIRE)) return -35;
+    IOLockLock(gQmpReqLock);
+    if (__atomic_load_n(&gQmpReqLive, __ATOMIC_ACQUIRE)) {IOLockUnlock(gQmpReqLock); return -16;}
+    gQmpReq = QcomQmpRequest{text, QCOM_QMP_REQ_PENDING, 0, 0};
+    __atomic_store_n(&gQmpReqLive, 1u, __ATOMIC_RELEASE);
+    wake(kEvQmp);
+    int rc = QCOM_QMP_REQ_PENDING;
+    for (unsigned waited = 0; waited < 3000; waited += 10) {
+        if (!__atomic_load_n(&gQmpReqLive, __ATOMIC_ACQUIRE)) {rc = gQmpReq.result; break;}
+        IOSleep(10);
+    }
+    IOLockUnlock(gQmpReqLock);
+    return rc == QCOM_QMP_REQ_PENDING ? QCOM_QMP_REQ_TIMEOUT : rc;
+}
+
 extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
     gClientLock = IOLockAlloc();
+    gQmpReqLock = IOLockAlloc();
     if (gClientLock && mode >= 2) sheng_qrtr_start();  // the router link registers before the DSP can open it
     thread_t thread = nullptr;
     if (!gClientLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
