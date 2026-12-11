@@ -188,7 +188,11 @@ static void test_standby_fsm_and_formatter(void)
     CHECK(sheng_disp_standby_format_row(&a, 4u, buf, sizeof buf) > 0u);
     CHECK(strstr(buf, "[disp pm] fsm=2 gated=1 slp=3 wk=2 dcs=10/0") != NULL);
     CHECK(strstr(buf, "dma=0xbab01000 cbcr=0x5ff") != NULL);
-    CHECK(sheng_disp_standby_format_row(&a, 5u, buf, sizeof buf) == 0u);
+    CHECK(sheng_disp_standby_format_row(&a, 5u, buf, sizeof buf) > 0u);
+    CHECK(strstr(buf, "[disp dfps]") != NULL);
+    CHECK(sheng_disp_standby_format_row(&a, 6u, buf, sizeof buf) > 0u);
+    CHECK(strstr(buf, "[disp vblank]") != NULL);
+    CHECK(sheng_disp_standby_format_row(&a, 7u, buf, sizeof buf) == 0u);
 
     // Tiny buffer must stay NUL-terminated and never overflow.
     char tiny[12];
@@ -197,12 +201,37 @@ static void test_standby_fsm_and_formatter(void)
     CHECK(n == 7u && tiny[0] == 0x5a && tiny[8] == '\0' && tiny[9] == 0x5a);
 }
 
+static void test_dfps_and_vblank_constants(void)
+{
+    // Live sheng NT36532E 120 Hz vsync_period = 2198 * 752 = 1652896 -> 60 Hz AVR vtotal = 3305792.
+    CHECK(sheng_disp_dfps_avr_vtotal(1652896u) == 3305792u);
+    CHECK(sheng_disp_dfps_avr_vtotal(0u) == 0u);
+    CHECK(sheng_disp_dfps_avr_vtotal(999999u) == 0u);
+    CHECK(sheng_disp_dfps_avr_vtotal(4000001u) == 0u);
+    CHECK(SHENG_DISP_MDSS_GIC_INTID == 115u);
+    CHECK(SHENG_DISP_MDP_IRQ_INTF1_VSYNC == (1u << 27));
+    CHECK(SHENG_DSI_VID_CFG0_AVR_EN == (1u << 29));
+
+    // DFPS policy transitions: OFF never lowers; AUTO lowers after >= 1000 ms static awake desktop;
+    // gaming / panel_off / system sleep always force 120 Hz (or clean standby baseline).
+    CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_OFF, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 5000u) == 0);
+    CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 999u) == 0);
+    CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 1000u) == 1);
+    CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_AWAKE, 0, 0, 1, 5000u) == 0);
+    CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_AWAKE, 1, 0, 0, 5000u) == 0);
+    CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_AWAKE, 0, 1, 0, 5000u) == 0);
+    CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_SLEEPING, 0, 0, 0, 5000u) == 0);
+    CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_FORCE_60, SHENG_DISP_STATE_AWAKE, 0, 0, 1, 0u) == 1);
+    CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_FORCE_60, SHENG_DISP_STATE_AWAKE, 1, 0, 0, 0u) == 0);
+}
+
 int main(void)
 {
     test_ktz8866_bl_en();
     test_dsi_6g_offsets_and_dcs_packing();
     test_disp_cc_order_and_clock_guard();
     test_standby_fsm_and_formatter();
+    test_dfps_and_vblank_constants();
     printf("display_standby_host: %u checks PASS\n", g_checks);
     return 0;
 }

@@ -19,6 +19,12 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "ShengDisplayStandby.h"
+extern "C" {
+int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx, uint32_t *outCpu, uint64_t *outAffinity) __attribute__((weak_import));
+extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
+bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
+}
 
 static inline void cleanDmaLine(const void *va) {
     __asm__ volatile("dc civac, %0\n\tdsb sy" :: "r"(va) : "memory");
@@ -32,6 +38,7 @@ struct Region {
 
 struct StandbyState {
     Region dispCc;
+    Region mdss;
     Region mdp;
     Region dsi[2];
     Region dmaRegion;
@@ -46,6 +53,8 @@ struct StandbyState {
     uint32_t savedDsiClkCtrl[2];
     uint32_t savedDsiCmdDmaCtrl[2];
     uint32_t savedDsiLaneCtrl[2];
+    uint32_t savedDsiVidCfg0[2];
+    uint32_t savedBaseVp;
     uint32_t savedCbcrMask;
 
     // Worker coordination (protected by lock; thread_wakeup on &workEvent / &awakeEvent).
@@ -60,6 +69,23 @@ struct StandbyState {
     bool active;
     bool workerStarted;
 
+    // T3-2 Hardware AVR DFPS (120.6 Hz <-> 60.3 Hz)
+    uint32_t dfpsMode;
+    bool dfpsActive;
+    volatile uint32_t dfpsHwActive;
+    volatile uint64_t lastActivityAbs;
+    uint32_t lastHidCount;
+
+    // T3-1 Hardware DPU VBlank IRQ (GIC_SPI 83 -> MDSS -> MDP INTF_1 VSYNC bit 27)
+    bool vblankEnabled;
+    volatile uint32_t vblankWanted;
+    volatile uint32_t vblankSuspended;
+    volatile uint32_t vblankFaulted;
+    volatile uint32_t vblankSpurious;
+    volatile uint64_t vblankIrqs;
+    volatile uint64_t lastVblankAbs;
+    void (*volatile vblankCb)(void *);
+    void *volatile vblankCtx;
     sheng_disp_standby_audit audit;
     sheng_disp_standby_audit cachedRow;
 };
@@ -179,6 +205,8 @@ void sampleAuditLocked(StandbyState *st) {
             a.intf_hsync[i] = rd32(mdp, b + SHENG_DISP_INTF_HSYNC_CTL);
             a.intf_vsync_period[i] = rd32(mdp, b + SHENG_DISP_INTF_VSYNC_PERIOD_F0);
         }
+        a.dfps_avr_ctrl = rd32(mdp, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_AVR_CONTROL);
+        a.dfps_vtotal = rd32(mdp, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_AVR_VTOTAL);
     }
     if (blocksClocked) {
         for (unsigned i = 0; i < 2; ++i) {
@@ -197,6 +225,14 @@ void sampleAuditLocked(StandbyState *st) {
             d.intr_ctrl = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
         }
     }
+    a.dfps_mode = st->dfpsMode;
+    a.dfps_active = st->dfpsActive ? 1u : 0u;
+    a.vblank_enabled = st->vblankEnabled ? 1u : 0u;
+    a.vblank_armed = __atomic_load_n(&st->vblankWanted, __ATOMIC_RELAXED) ? 1u : 0u;
+    a.vblank_suspended = __atomic_load_n(&st->vblankSuspended, __ATOMIC_RELAXED) ? 1u : 0u;
+    a.vblank_faulted = __atomic_load_n(&st->vblankFaulted, __ATOMIC_RELAXED) ? 1u : 0u;
+    a.vblank_spurious = __atomic_load_n(&st->vblankSpurious, __ATOMIC_RELAXED);
+    a.vblank_irqs = __atomic_load_n(&st->vblankIrqs, __ATOMIC_RELAXED);
     ++a.samples;
     if (a.stage == 1) a.stage = 2;
 }
@@ -225,8 +261,10 @@ bool captureBaselineIfNeeded(StandbyState *st) {
         st->savedDsiClkCtrl[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CLK_CTRL));
         st->savedDsiCmdDmaCtrl[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL));
         st->savedDsiLaneCtrl[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_LANE_CTRL));
+        st->savedDsiVidCfg0[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_VID_CFG0));
     }
     st->savedCbcrMask = cbcrMask;
+    st->savedBaseVp = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_VSYNC_PERIOD_F0);
     st->audit.saved_cbcr_mask = cbcrMask;
     st->baselineSaved = true;
     return true;
@@ -378,12 +416,119 @@ bool ungateDispCcClocks(StandbyState *st) {
     return allOk;
 }
 
+
+// ---- T3-1 Hardware DPU VBlank IRQ helpers ----
+void mdssVblankIrq(void *ctx) {
+    StandbyState *st = static_cast<StandbyState *>(ctx);
+    if (!st || __atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
+    const uint32_t mdssSt = rd32(st->mdss.va, SHENG_DISP_MDSS_HW_INTR_STATUS);
+    if ((mdssSt & SHENG_DISP_MDSS_INTR_MDP) == 0u) {
+        if (__atomic_fetch_add(&st->vblankSpurious, 1u, __ATOMIC_RELAXED) > 50000u) {
+            __atomic_store_n(&st->vblankFaulted, 1u, __ATOMIC_RELEASE);
+            wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN,
+                 rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN) & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        }
+        return;
+    }
+    const uint32_t mdpSt = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_STATUS);
+    if ((mdpSt & SHENG_DISP_MDP_IRQ_INTF1_VSYNC) != 0u) {
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        __atomic_store_n(&st->lastVblankAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+        __atomic_fetch_add(&st->vblankIrqs, 1ull, __ATOMIC_RELAXED);
+        void (*cb)(void *) = __atomic_load_n(&st->vblankCb, __ATOMIC_ACQUIRE);
+        void *cbCtx = __atomic_load_n(&st->vblankCtx, __ATOMIC_ACQUIRE);
+        if (cb) cb(cbCtx);
+    } else if (__atomic_fetch_add(&st->vblankSpurious, 1u, __ATOMIC_RELAXED) > 50000u) {
+        __atomic_store_n(&st->vblankFaulted, 1u, __ATOMIC_RELEASE);
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN,
+             rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN) & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+    }
+}
+
+void vblankApplyHw(StandbyState *st, bool enable) {
+    if (!st || !st->vblankEnabled || !st->mdp.va) return;
+    if (__atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
+    const uint32_t cur = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN);
+    if (enable) {
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, cur | SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+    } else {
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, cur & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+    }
+}
+
+void vblankSuspend(StandbyState *st) {
+    if (!st || !st->vblankEnabled) return;
+    __atomic_store_n(&st->vblankSuspended, 1u, __ATOMIC_RELEASE);
+    if (!st->clocksGated && st->mdp.va) {
+        vblankApplyHw(st, false);
+    }
+}
+
+void vblankResume(StandbyState *st) {
+    if (!st || !st->vblankEnabled) return;
+    __atomic_store_n(&st->vblankSuspended, 0u, __ATOMIC_RELEASE);
+    if (!st->clocksGated && st->mdp.va && __atomic_load_n(&st->vblankWanted, __ATOMIC_ACQUIRE) != 0u) {
+        vblankApplyHw(st, true);
+    }
+}
+
+// ---- T3-2 NT36532E Hardware AVR 120.6 Hz <-> 60.3 Hz DFPS helpers ----
+uint32_t currentHidActivity() {
+    uint32_t n = &native_hid_input_events ? (native_hid_input_events[6] + native_hid_input_events[4] + native_hid_input_events[5]) : 0u;
+    if (&native_keyboard_hid_stats) n += static_cast<uint32_t>(native_keyboard_hid_stats[1]);
+    return n;
+}
+
+void applyDfpsHw(StandbyState *st, bool enableLow) {
+    if (!st || st->clocksGated || !st->mdp.va || !st->dsi[0].va || !st->dsi[1].va) return;
+    if (enableLow == st->dfpsActive) return;
+    if (!captureBaselineIfNeeded(st)) return;
+    const uint32_t avrVtot = sheng_disp_dfps_avr_vtotal(st->savedBaseVp);
+    if (enableLow) {
+        if (avrVtot == 0u) return;
+        // Enable AVR support in Dual-DSI VID_CFG0 bit 29, then configure INTF_1/INTF_2 AVR continuous 60 Hz.
+        for (unsigned i = 0; i < 2; ++i) {
+            wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_VID_CFG0),
+                 st->savedDsiVidCfg0[i] | SHENG_DSI_VID_CFG0_AVR_EN);
+        }
+        const uint32_t intfs[2] = {SHENG_DISP_INTF1_OFF, SHENG_DISP_INTF2_OFF};
+        for (unsigned i = 0; i < 2; ++i) {
+            wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_VTOTAL, avrVtot);
+            wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_MODE, 0u);
+            wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_CONTROL, SHENG_DISP_INTF_AVR_EN);
+        }
+        st->dfpsActive = true;
+        __atomic_store_n(&st->dfpsHwActive, 1u, __ATOMIC_RELEASE);
+        ++st->audit.dfps_enters;
+    } else {
+        // Clear AVR enable and pulse AVR_TRIGGER so any extended blanking exits immediately to 120.6 Hz.
+        const uint32_t intfs[2] = {SHENG_DISP_INTF1_OFF, SHENG_DISP_INTF2_OFF};
+        for (unsigned i = 0; i < 2; ++i) {
+            wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_CONTROL, 0u);
+            wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_TRIGGER, 1u);
+        }
+        for (unsigned i = 0; i < 2; ++i) {
+            wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_VID_CFG0), st->savedDsiVidCfg0[i]);
+        }
+        st->dfpsActive = false;
+        __atomic_store_n(&st->dfpsHwActive, 0u, __ATOMIC_RELEASE);
+        ++st->audit.dfps_exits;
+    }
+}
 // Executes Stage 1C (and Stage 1D if gateClocks) sleep entry without holding st->lock across sleeps.
 bool executeEnterStandby(StandbyState *st, bool gateClocks) {
     if (!captureBaselineIfNeeded(st)) {
         st->audit.last_err = -20;
         return false;
     }
+    // Always exit AVR DFPS and mask DPU VBlank IRQ before touching panel/clocks.
+    if (st->dfpsActive) applyDfpsHw(st, false);
+    vblankSuspend(st);
 
     // 1. Send Dual-DSI LP DCS 0x28 (DISPLAY_OFF) in BLLP -> 50 ms.
     if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_OFF, true)) {
@@ -513,6 +658,7 @@ bool executeExitStandby(StandbyState *st) {
         IOLog("sheng disp standby: INTF restart frame count stalled (fc=%u)\n", fcBefore);
     }
 
+    vblankResume(st);
     // 6. Notify TouchProbe TDDI guard to confirm THP scanning is live.
     if (&sheng_touch_post_display_wake) {
         sheng_touch_post_display_wake();
@@ -568,7 +714,31 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                 __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
                 thread_wakeup(reinterpret_cast<event_t>(&st->awakeEvent));
             }
-            assert_wait(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT);
+            // Evaluate T3-2 AVR DFPS while awake (zero overhead when dfpsMode == 0).
+            if (st->state == SHENG_DISP_STATE_AWAKE && (st->dfpsMode != SHENG_DISP_DFPS_OFF || st->dfpsActive)) {
+                const uint32_t hidNow = currentHidActivity();
+                if (hidNow != st->lastHidCount) {
+                    st->lastHidCount = hidNow;
+                    __atomic_store_n(&st->lastActivityAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+                }
+                const uint64_t lastAct = __atomic_load_n(&st->lastActivityAbs, __ATOMIC_ACQUIRE);
+                const uint64_t idleMs = lastAct ? (elapsedUs(lastAct) / 1000ull) : 0ull;
+                const int gpuAct = (&sheng_sched_has_active_gpu_render && sheng_sched_has_active_gpu_render()) ? 1 : 0;
+                const bool wantLow = sheng_disp_dfps_want_low(
+                    st->dfpsMode, st->state, st->wantOff ? 1 : 0, st->inSystemSleep ? 1 : 0, gpuAct, idleMs) != 0;
+                if (wantLow != st->dfpsActive) {
+                    applyDfpsHw(st, wantLow);
+                    sampleAuditLocked(st);
+                    st->cachedRow = st->audit;
+                }
+            }
+            if (st->state == SHENG_DISP_STATE_AWAKE && st->dfpsMode == SHENG_DISP_DFPS_AUTO) {
+                uint64_t pollAbs = 0;
+                nanoseconds_to_absolutetime(200ull * NSEC_PER_MSEC, &pollAbs);
+                assert_wait_deadline(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT, mach_absolute_time() + pollAbs);
+            } else {
+                assert_wait(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT);
+            }
             IOLockUnlock(st->lock);
             thread_block(THREAD_CONTINUE_NULL);
             IOLockLock(st->lock);
@@ -650,16 +820,23 @@ void standbyWaitAwakeSlow() {
 
 extern "C" void sheng_display_standby_probe(void) {
     if (__atomic_load_n(&gState, __ATOMIC_ACQUIRE) != nullptr) return;
-    unsigned mode = 0;
-    if (!PE_parse_boot_argn("disp-standby", &mode, sizeof mode) || mode == 0u) return;
+    unsigned mode = 0, dfpsMode = 0, vblankEn = 0;
+    (void)PE_parse_boot_argn("disp-standby", &mode, sizeof mode);
+    (void)PE_parse_boot_argn("disp-dfps", &dfpsMode, sizeof dfpsMode);
+    (void)PE_parse_boot_argn("dpu-vblank", &vblankEn, sizeof vblankEn);
+    if (mode == 0u && dfpsMode == 0u && vblankEn == 0u) return;
     if (mode > SHENG_DISP_MODE_MAX) mode = SHENG_DISP_MODE_MAX;
+    if (dfpsMode > SHENG_DISP_DFPS_MAX) dfpsMode = SHENG_DISP_DFPS_MAX;
 
     StandbyState *st = static_cast<StandbyState *>(IOMallocData(sizeof(StandbyState)));
     if (!st) return;
     bzero(st, sizeof(StandbyState));
     st->audit.requested_mode = mode;
     st->mode = mode;
+    st->dfpsMode = dfpsMode;
     st->state = SHENG_DISP_STATE_AWAKE;
+    st->lastActivityAbs = mach_absolute_time();
+    st->lastHidCount = currentHidActivity();
     st->lock = IOLockAlloc();
     if (!st->lock) {
         st->audit.stage = -1;
@@ -667,6 +844,11 @@ extern "C" void sheng_display_standby_probe(void) {
         return;
     }
     if (!mapRegion(st->dispCc, SHENG_DISP_CC_BASE, SHENG_DISP_CC_SIZE)) {
+        st->audit.stage = -2;
+        __atomic_store_n(&gState, st, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!mapRegion(st->mdss, SHENG_DISP_MDSS_BASE, SHENG_DISP_MDSS_SIZE)) {
         st->audit.stage = -2;
         __atomic_store_n(&gState, st, __ATOMIC_RELEASE);
         return;
@@ -708,6 +890,17 @@ extern "C" void sheng_display_standby_probe(void) {
         IOLog("sheng disp standby: 32-bit MDSS DMA buffer unavailable, falling back to audit mode=1\n");
     }
 
+    if (vblankEn != 0u && &armcpu_spi_attach && st->mdss.va && st->mdp.va) {
+        // Mask and clear INTF_1 VSYNC before attaching GIC SPI 83 so no IRQ fires until armed.
+        const uint32_t curEn = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN);
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, curEn & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        if (armcpu_spi_attach(SHENG_DISP_MDSS_GIC_INTID, false, mdssVblankIrq, st, nullptr, nullptr) == 0) {
+            st->vblankEnabled = true;
+            st->audit.vblank_enabled = 1u;
+            IOLog("sheng disp vblank: attached GIC SPI %u (INTF_1 VSYNC)\n", SHENG_DISP_MDSS_GIC_INTID);
+        }
+    }
     __atomic_store_n(&gState, st, __ATOMIC_RELEASE);
 }
 
@@ -795,6 +988,57 @@ extern "C" void sheng_display_standby_wake_async(void) {
         thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     }
     IOLockUnlock(st->lock);
+}
+
+extern "C" int sheng_display_dfps_control(int set, int value) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !st->active || !st->workerStarted) return -1;
+    if (!set) {
+        IOLockLock(st->lock);
+        const int cur = static_cast<int>(st->dfpsMode);
+        IOLockUnlock(st->lock);
+        return cur;
+    }
+    if (value < 0 || value > static_cast<int>(SHENG_DISP_DFPS_MAX)) return -2;
+    IOLockLock(st->lock);
+    st->dfpsMode = static_cast<uint32_t>(value);
+    __atomic_store_n(&st->lastActivityAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
+    IOLockUnlock(st->lock);
+    return 0;
+}
+
+extern "C" void sheng_disp_dfps_note_activity(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st) return;
+    __atomic_store_n(&st->lastActivityAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+    if (__builtin_expect(__atomic_load_n(&st->dfpsHwActive, __ATOMIC_ACQUIRE) != 0u, 0)) {
+        thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
+    }
+}
+
+extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->vblankEnabled) return -1;
+    __atomic_store_n(&st->vblankCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->vblankCb, cb, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" void sheng_dpu_vblank_arm(bool enable) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->vblankEnabled) return;
+    const uint32_t want = enable ? 1u : 0u;
+    const uint32_t prev = __atomic_exchange_n(&st->vblankWanted, want, __ATOMIC_ACQ_REL);
+    if (prev == want) return;
+    if (__atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) == 0u && !st->clocksGated) {
+        vblankApplyHw(st, enable);
+    }
+}
+
+extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    return st ? __atomic_load_n(&st->lastVblankAbs, __ATOMIC_ACQUIRE) : 0ull;
 }
 
 extern "C" unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) {

@@ -53,6 +53,22 @@ static inline uint8_t sheng_ktz8866_bl_en_value(uint8_t initial_reg, int enable)
 #define SHENG_DISP_INTF_LINE_COUNT      0x0b0u
 #define SHENG_DISP_INTF_STATUS          0x26cu
 #define SHENG_DISP_INTF_STATUS_ACTIVE   0x00000001u
+#define SHENG_DISP_INTF_AVR_CONTROL     0x270u
+#define SHENG_DISP_INTF_AVR_MODE        0x274u
+#define SHENG_DISP_INTF_AVR_TRIGGER     0x278u
+#define SHENG_DISP_INTF_AVR_VTOTAL      0x27cu
+#define SHENG_DISP_INTF_AVR_EN          (1u << 0)
+#define SHENG_DISP_INTF_AVR_STATUS      (1u << 31)
+
+// SM8550 MDSS / DPU 9.0 INTF_1 VSYNC interrupt (sm8550.dtsi GIC_SPI 83, mdss.xml +0x10,
+// dpu_hwio.h INTR_EN/STATUS/CLEAR +0x10/+0x14/+0x18, dpu_9_0_sm8550.h INTF_1 intr_vsync bit 27).
+#define SHENG_DISP_MDSS_GIC_INTID       (32u + 83u)
+#define SHENG_DISP_MDSS_HW_INTR_STATUS  0x010u
+#define SHENG_DISP_MDSS_INTR_MDP        (1u << 0)
+#define SHENG_DISP_MDP_INTR_EN          0x010u
+#define SHENG_DISP_MDP_INTR_STATUS      0x014u
+#define SHENG_DISP_MDP_INTR_CLEAR       0x018u
+#define SHENG_DISP_MDP_IRQ_INTF1_VSYNC  (1u << 27)
 
 // SM8550 MDSS SMMU identity-mapped 32-bit DMA range (NativeUfs.cpp bank 3 l1[2..3]).
 #define SHENG_DISP_DMA_IOVA_MIN         UINT64_C(0x80000000)
@@ -105,6 +121,8 @@ static inline int sheng_disp_dma_pa_valid(uint64_t pa, uint64_t bytes)
 #define SHENG_DSI_CMD_DMA_FROM_FB       (1u << 28)
 #define SHENG_DSI_CMD_DMA_BROADCAST_EN  (1u << 31)
 
+// DSI_VID_CFG0 AVR_SUPPORT_ENABLE bit (Qualcomm dsi_ctrl_hw_cmn_setup_avr).
+#define SHENG_DSI_VID_CFG0_AVR_EN       (1u << 29)
 // DSI_INTR_CTRL bits (dsi.xml; odd bits are IRQ masks, even bits are W1C status).
 #define SHENG_DSI_IRQ_CMD_DMA_DONE      (1u << 0)
 #define SHENG_DSI_IRQ_VIDEO_DONE        (1u << 16)
@@ -318,6 +336,42 @@ static inline struct sheng_disp_standby_decision sheng_disp_standby_plan(
     return d;
 }
 
+// ---- T3-2: NT36532E Hardware AVR 120.6 Hz <-> 60.3 Hz idle DFPS ----
+// panel-novatek-nt36532e.c sheng_tianma_modes: 120 Hz (vtotal=2198, vp=1652896) and 60 Hz
+// (vtotal=4396, vp=3305792 = 2*1652896) share identical pixel clock, DSI clock, and panel 0xB2/0xB3 regs.
+enum sheng_disp_dfps_mode {
+    SHENG_DISP_DFPS_OFF      = 0u,
+    SHENG_DISP_DFPS_AUTO     = 1u,
+    SHENG_DISP_DFPS_FORCE_60 = 2u,
+    SHENG_DISP_DFPS_MAX      = 2u,
+};
+
+#define SHENG_DISP_DFPS_IDLE_MS 1000u
+
+static inline uint32_t sheng_disp_dfps_avr_vtotal(uint32_t base_vsync_period)
+{
+    // Guard against unexpected timings; live sheng NT36532E 120 Hz reads 1,652,896 (= 2198 * 752).
+    if (base_vsync_period < 1000000u || base_vsync_period > 4000000u) return 0u;
+    return base_vsync_period * 2u;
+}
+
+static inline int sheng_disp_dfps_want_low(
+    uint32_t dfps_mode,
+    uint32_t standby_state,
+    int want_off,
+    int in_system_sleep,
+    int active_gpu_render,
+    uint64_t idle_ms)
+{
+    if (dfps_mode == SHENG_DISP_DFPS_OFF || standby_state != SHENG_DISP_STATE_AWAKE ||
+        want_off || in_system_sleep) {
+        return 0;
+    }
+    if (dfps_mode == SHENG_DISP_DFPS_FORCE_60) return 1;
+    if (active_gpu_render) return 0;
+    return idle_ms >= SHENG_DISP_DFPS_IDLE_MS ? 1 : 0;
+}
+
 // ---- Read-only hardware audit + Stage 1C/1D runtime telemetry snapshot ----
 struct sheng_disp_dsi_audit {
     uint32_t hw_version;
@@ -378,9 +432,22 @@ struct sheng_disp_standby_audit {
     uint32_t last_wake_ms;
     uint32_t dma_pa;
     uint32_t saved_cbcr_mask;
+    // T3-2 AVR DFPS & T3-1 DPU VBlank IRQ telemetry
+    uint32_t dfps_mode;
+    uint32_t dfps_active;
+    uint32_t dfps_vtotal;
+    uint32_t dfps_avr_ctrl;
+    uint32_t dfps_enters;
+    uint32_t dfps_exits;
+    uint32_t vblank_enabled;
+    uint32_t vblank_armed;
+    uint32_t vblank_suspended;
+    uint32_t vblank_faulted;
+    uint32_t vblank_spurious;
+    uint64_t vblank_irqs;
 };
 
-enum { SHENG_DISP_STANDBY_DIAG_ROWS = 5 };
+enum { SHENG_DISP_STANDBY_DIAG_ROWS = 7 };
 
 static inline unsigned sheng_disp_standby_format_row(
     const struct sheng_disp_standby_audit *a,
@@ -418,6 +485,16 @@ static inline unsigned sheng_disp_standby_format_row(
             a->intf_stop_fail, a->intf_start_fail, a->clk_gates, a->clk_ungates, a->clk_fail,
             a->consec_timeouts, a->last_err, a->last_dcs_us, a->last_wake_ms,
             a->dma_pa, a->saved_cbcr_mask);
+    } else if (row_index == 5u) {
+        n = snprintf(out, cap,
+            "[disp dfps] mode=%u active=%u hz=%u/120 vtot=%u avr_ctl=0x%x enter=%u exit=%u vid0=0x%x",
+            a->dfps_mode, a->dfps_active, a->dfps_active ? 60u : 120u,
+            a->dfps_vtotal, a->dfps_avr_ctrl, a->dfps_enters, a->dfps_exits, a->dsi[0].vid_cfg0);
+    } else if (row_index == 6u) {
+        n = snprintf(out, cap,
+            "[disp vblank] en=%u armed=%u susp=%u fault=%u irqs=%llu spur=%u",
+            a->vblank_enabled, a->vblank_armed, a->vblank_suspended, a->vblank_faulted,
+            (unsigned long long)a->vblank_irqs, a->vblank_spurious);
     } else {
         return 0u;
     }
@@ -436,6 +513,11 @@ void sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));
 void sheng_display_standby_wake_async(void) __attribute__((weak_import));
 void sheng_touch_post_display_wake(void) __attribute__((weak_import));
+int sheng_display_dfps_control(int set, int value) __attribute__((weak_import));
+void sheng_disp_dfps_note_activity(void) __attribute__((weak_import));
+int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) __attribute__((weak_import));
+void sheng_dpu_vblank_arm(bool enable) __attribute__((weak_import));
+uint64_t sheng_dpu_vblank_last_abs(void) __attribute__((weak_import));
 
 #ifdef __cplusplus
 }
