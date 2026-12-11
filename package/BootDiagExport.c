@@ -1107,6 +1107,7 @@ extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __at
 extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
 extern unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
+extern void native_ufs_stats_text(char *, size_t) __attribute__((weak_import));
 
 // Live read-only display/GPU telemetry snapshot for SSH 120 Hz A/B benchmarking without rebooting into linux-log.
 // Read with `sysctl -n kern.unixnu_disp_diag` and `sysctl -b kern.unixnu_p1disp01 > p1disp01.bin`.
@@ -1306,6 +1307,15 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     for (unsigned di = 0; di < 5; ++di) {
       if (!sheng_display_standby_diag_row(di, drow, sizeof drow)) break;
       DD_PUT(f_drow, drow);
+    }
+  }
+  if (&native_ufs_stats_text) {
+    char urow[384];
+    urow[0] = '\0';
+    native_ufs_stats_text(urow, sizeof urow);
+    if (urow[0]) {
+      static const char f_ufs[] BL_DC_STR = "[ufs] %s\n";
+      DD_PUT(f_ufs, urow);
     }
   }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
