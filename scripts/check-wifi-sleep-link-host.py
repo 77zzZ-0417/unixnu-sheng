@@ -54,4 +54,8 @@ if 'sheng_wifi_sleep_level_valid' not in handler and 'value > 3' not in handler:
 for marker in ('[wifi sleep]', 'm3=', 'l2='):
     if marker not in export:
         fail(f'BootDiagExport.c missing {marker!r}')
+builder = (ROOT / 'scripts/build-ath12k-wifi.py').read_text()
+for name in ('_nw_wifi_m3_request', '_nw_wifi_m3_state'):
+    if f"'{name}'" not in builder:
+        fail(f'build-ath12k-wifi.py must keep {name} (every other module global becomes _nwk_...)')
 print('wifi sleep link wiring: PASS')
