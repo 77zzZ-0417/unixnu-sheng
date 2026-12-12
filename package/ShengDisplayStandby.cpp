@@ -27,11 +27,12 @@ bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
 extern volatile uint32_t sheng_gpu_work_mhz __attribute__((weak_import));        // GpuPowerProbe.cpp, DFPS game detection
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));    // GopFramebuffer, [3] scanout latches over 50 ms
 void sheng_battery_charge_limit_refresh(void) __attribute__((weak_import));
-// ShengPanelPower.cpp (HANDOFF TODO-3.3, kern.unixnu_panel_bias_sleep): the panel's rails and reset across a standby.
-int sheng_panel_power_wanted(int system_sleep) __attribute__((weak_import));
-int sheng_panel_power_is_off(void) __attribute__((weak_import));
-int sheng_panel_power_off(void) __attribute__((weak_import));
-int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes), void *ctx) __attribute__((weak_import));
+// ShengPanelPower.cpp (HANDOFF TODO-3.3, kern.unixnu_panel_bias_sleep): the panel's rails and reset across a standby; same board
+// archive, so no weak imports (each would add a GOT entry to the kernel's __DATA).
+int sheng_panel_power_wanted(int system_sleep);
+int sheng_panel_power_is_off(void);
+int sheng_panel_power_off(void);
+int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes), void *ctx);
 }
 
 static inline void cleanDmaLine(const void *va) {
@@ -689,7 +690,7 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks) {
 
     // 4b. kern.unixnu_panel_bias_sleep (TODO-3.3): the panel's bias off now that it sleeps and nothing scans out to it
     //     (ShengPanelPower.cpp; the wake brings it up from cold).
-    if (&sheng_panel_power_wanted && sheng_panel_power_wanted(st->inSystemSleep ? 1 : 0)) (void)sheng_panel_power_off();
+    if (sheng_panel_power_wanted(st->inSystemSleep ? 1 : 0)) (void)sheng_panel_power_off();
 
     // 5. Stage 1D (disp-standby=3): gate active DISP_CC branch clocks (never AHB / MDSS_GDSC).
     if (gateClocks) {
@@ -730,7 +731,7 @@ bool executeExitStandby(StandbyState *st) {
 
     // 2b. A panel whose bias went off comes up from cold first: rails, reset pulses, init sequence with the DSC picture parameter set
     //     (ShengPanelPower.cpp, as Linux's nt36532e_prepare); the sleep-out and display-on below finish it.
-    if (&sheng_panel_power_is_off && sheng_panel_power_is_off() && &sheng_panel_power_on) {
+    if (sheng_panel_power_is_off()) {
         if (sheng_panel_power_on(panelSend, st) != 0) ok = false;
     }
 
@@ -1127,7 +1128,7 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) {
     }
     // A screen already off before the sleep began entered its standby awake: kern.unixnu_panel_bias_sleep=1 takes the bias off now
     // (the panel is in SLEEP_IN and the worker idle; only the rails and the reset move).
-    if (st->state == SHENG_DISP_STATE_ASLEEP && &sheng_panel_power_wanted && sheng_panel_power_wanted(1)) (void)sheng_panel_power_off();
+    if (st->state == SHENG_DISP_STATE_ASLEEP && sheng_panel_power_wanted(1)) (void)sheng_panel_power_off();
     IOLockUnlock(st->lock);
 }
 
