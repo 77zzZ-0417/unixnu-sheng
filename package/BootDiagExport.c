@@ -669,6 +669,24 @@ static const char d_bright_save[] BDE_DC = "Bright-screen CPU/DDR/GPU idle power
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_bright_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_bright_save, "I", d_bright_save);
 
+extern volatile uint32_t sheng_wifi_sleep_off_enabled __attribute__((weak_import));
+extern volatile uint32_t sheng_wifi_sleep_stats[4] __attribute__((weak_import));
+static int unixnu_wifi_sleep_off SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_wifi_sleep_off_enabled) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || value > 1) return EINVAL;
+  __atomic_store_n(&sheng_wifi_sleep_off_enabled, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_wifi_sleep_off[] BDE_DC = "Turn the Wi-Fi radio off across platform sleep (0=keep, 1=off and back on at wake)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_sleep_off, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_wifi_sleep_off, "I", d_wifi_sleep_off);
+
 extern int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
 static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -1392,6 +1410,12 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile int32_t *bs = &native_buttons_stats ? native_buttons_stats : NULL;
     DD_PUT(f_slp, sheng_sleep_stats[0], sheng_sleep_stats[1], sheng_sleep_stats[2], sheng_sleep_stats[3],
            sheng_sleep_stats[6], sheng_sleep_stats[7], bs ? bs[0] : 0, bs ? bs[1] : 0, bs ? bs[2] : 0);
+  }
+  if (&sheng_wifi_sleep_stats && &sheng_wifi_sleep_off_enabled &&
+      (sheng_wifi_sleep_off_enabled != 0u || sheng_wifi_sleep_stats[0] != 0u)) {
+    static const char f_wsl[] BL_DC_STR = "[wifi sleep] en=%u off=%u on=%u already_off=%u now_off=%u\n";
+    DD_PUT(f_wsl, sheng_wifi_sleep_off_enabled, sheng_wifi_sleep_stats[0], sheng_wifi_sleep_stats[1], sheng_wifi_sleep_stats[2],
+           sheng_wifi_sleep_stats[3]);
   }
   if (&native_gpu_acd && native_gpu_acd[0] != 0) {
     static const char f_acd[] BL_DC_STR = "[gpu acd] en=%d aoss=%d tries=%d ok=%d\n";

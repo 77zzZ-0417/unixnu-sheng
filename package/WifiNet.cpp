@@ -975,6 +975,42 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
 
 // ---- registry entries (see the top of the file in the build: the classes are registered late) ----
 }  // namespace
+
+// Wi-Fi across platform sleep (HANDOFF TODO-3.2, first step; kern.unixnu_wifi_sleep_off, default 0): with it on, a sleep turns the radio
+// off the way the user's Wi-Fi switch does (explicit link down to BSD and Apple80211, then nw_wifi_power) and the wake turns it back on
+// when it was on. The power switch the wireless daemon sees (gPower) is left alone, so nothing is told that Wi-Fi was switched off; it
+// sees a lost link and joins again after the wake. The firmware stays loaded and the PCIe link up (ASPM L1): this measures what the
+// radio costs a sleep before MHI M3 and PCIe L2 are attempted. [0] turned off for a sleep, [1] turned back on, [2] sleeps with Wi-Fi
+// already off, [3] 1 while off for a sleep.
+extern "C" {
+volatile uint32_t sheng_wifi_sleep_off_enabled;
+volatile uint32_t sheng_wifi_sleep_stats[4];
+}
+static bool gSleepRadioOff;
+extern "C" void sheng_wifi_sleep_radio(int sleeping) {
+  if (sleeping) {
+    if (!__atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE) || gSleepRadioOff) return;
+    if (!gPower) { sheng_wifi_sleep_stats[2] = sheng_wifi_sleep_stats[2] + 1; return; }
+    log(6, "wifi-net: radio off for sleep");
+    disconnect_user();
+    nw_wifi_power(0);
+    if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(0);
+    sheng_wifi_wake();
+    gSleepRadioOff = true;
+    sheng_wifi_sleep_stats[0] = sheng_wifi_sleep_stats[0] + 1;
+    sheng_wifi_sleep_stats[3] = 1;
+    return;
+  }
+  if (!gSleepRadioOff) return;
+  gSleepRadioOff = false;
+  sheng_wifi_sleep_stats[3] = 0;
+  if (!gPower) return;
+  log(6, "wifi-net: radio on after sleep");
+  nw_wifi_power(1);
+  if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
+  sheng_wifi_wake();
+  sheng_wifi_sleep_stats[1] = sheng_wifi_sleep_stats[1] + 1;
+}
 #if !SHENG_WIFI_ETHERNET
 
 class IO80211Controller : public IOService { OSDeclareDefaultStructors(IO80211Controller); };
