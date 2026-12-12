@@ -669,6 +669,23 @@ static const char d_bright_save[] BDE_DC = "Bright-screen CPU/DDR/GPU idle power
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_bright_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_bright_save, "I", d_bright_save);
 
+extern int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
+static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&armcpu_sleep_psci_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = armcpu_sleep_psci_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0) return EINVAL;
+  return armcpu_sleep_psci_control(1, (uint32_t)value) < 0 ? ENOMEM : 0;
+}
+static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x41000044=cluster power collapse)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
+
 extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
 static int unixnu_ufs_ah8 SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
