@@ -757,6 +757,23 @@ static const char d_panel_bias_sleep[] BDE_DC =
     "Panel bias off in standby (0=keep, 1=only for platform sleep, 2=every screen-off); the wake powers the panel up from cold";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_bias_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_panel_bias_sleep, "I", d_panel_bias_sleep);
+extern int native_legacy_layers_control(int set, int value) __attribute__((weak_import));   /* GopFramebuffer NativeLegacyDisplay.cpp */
+extern int native_legacy_layers_stats(uint32_t out[8]) __attribute__((weak_import));
+static int unixnu_dpu_layers SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&native_legacy_layers_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = native_legacy_layers_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return native_legacy_layers_control(1, value) ? EINVAL : 0;
+}
+static const char d_dpu_layers[] BDE_DC =
+    "Display layers (1=one, 2=MaxNumLayers 2 and count second layers, 3=also the second on the DMA pipes); WindowServer reads it at start";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dpu_layers, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_dpu_layers, "I", d_dpu_layers);
 
 extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
 static int unixnu_ufs_ah8 SYSCTL_HANDLER_ARGS {
@@ -1500,6 +1517,12 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       static const char f_pp[] BL_DC_STR =
         "[panel power] en=%d cuts=%u cold_ups=%u inits=%u init_fail=%u fail_at=%u refused=%u up_ms=%u pps=%d\n";
       DD_PUT(f_pp, sheng_panel_power_control(0, 0), pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6], (int32_t)pp[7]);
+  if (&native_legacy_layers_stats && &native_legacy_layers_control) {
+    uint32_t dl[8];
+    if (native_legacy_layers_stats(dl) && dl[0] > 1) {
+      static const char f_dl[] BL_DC_STR =
+        "[dpu layers] mode=%u two_layer_swaps=%u src=%ux%u dst=%u,%u fmt=0x%x composed=%u without=%u last=%d\n";
+      DD_PUT(f_dl, dl[0], dl[1], dl[2] & 0xffffu, dl[2] >> 16, dl[3] & 0xffffu, dl[3] >> 16, dl[4], dl[5], dl[6], (int32_t)dl[7]);
     }
   }
   if (&armcpu_stats_row) {
