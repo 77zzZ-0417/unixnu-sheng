@@ -27,6 +27,11 @@ bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
 extern volatile uint32_t sheng_gpu_work_mhz __attribute__((weak_import));        // GpuPowerProbe.cpp, DFPS game detection
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));    // GopFramebuffer, [3] scanout latches over 50 ms
 void sheng_battery_charge_limit_refresh(void) __attribute__((weak_import));
+// ShengPanelPower.cpp (HANDOFF TODO-3.3, kern.unixnu_panel_bias_sleep): the panel's rails and reset across a standby.
+int sheng_panel_power_wanted(int system_sleep) __attribute__((weak_import));
+int sheng_panel_power_is_off(void) __attribute__((weak_import));
+int sheng_panel_power_off(void) __attribute__((weak_import));
+int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes), void *ctx) __attribute__((weak_import));
 }
 
 static inline void cleanDmaLine(const void *va) {
@@ -296,15 +301,17 @@ bool captureBaselineIfNeeded(StandbyState *st) {
     return true;
 }
 
-// Sends one 4-byte MIPI DCS short write (0 params) in LP mode to both DSI1 (slave) and DSI0 (master),
-// matching msm_dsi_manager_cmd_xfer_trigger() and dsi_cmd_dma_add() on SM8550 DSI 6G v2.7.
-bool sendDualDsiDcsShort(StandbyState *st, uint8_t dcsCmd, bool inVideoMode) {
-    if (!st->dmaBuf || !st->dmaPa) return false;
+// Sends one packet already in the MSM command DMA format (dsi_cmd_dma_add: a 4-byte header, a long packet's payload padded to a
+// multiple of 4) in LP mode to both DSI1 (slave) and DSI0 (master), matching msm_dsi_manager_cmd_xfer_trigger() on SM8550 DSI 6G
+// v2.7. tag names the packet in the audit (the DCS code of a short write).
+bool sendDualDsiPacket(StandbyState *st, const uint8_t *packet, uint32_t bytes, bool inVideoMode, uint8_t tag) {
+    if (!st->dmaBuf || !st->dmaPa || !bytes || (bytes & 3u) || bytes > 1024u) return false;
     const uint64_t t0 = mach_absolute_time();
+    const uint8_t dcsCmd = tag;
 
-    // 1. Pack 4-byte MSM DSI 6G command header word and clean to PoC DRAM.
-    st->dmaBuf[0] = sheng_dsi_pack_dcs_short_u32(0u, dcsCmd, 0, 0u, 1);
-    cleanDmaLine(st->dmaBuf);
+    // 1. Copy the packet into the DMA page and clean it to PoC DRAM, one 64-byte line at a time.
+    memcpy(st->dmaBuf, packet, bytes);
+    for (uint32_t line = 0; line < bytes; line += 64u) cleanDmaLine(reinterpret_cast<const uint8_t *>(st->dmaBuf) + line);
 
     // 2. Ensure LP + FROM_FRAME_BUFFER + CMD_MODE_EN + ENABLE on both links; clear stale CMD_DMA_DONE.
     for (unsigned i = 0; i < 2; ++i) {
@@ -340,7 +347,7 @@ bool sendDualDsiDcsShort(StandbyState *st, uint8_t dcsCmd, bool inVideoMode) {
     for (int i = 1; i >= 0; --i) {
         const uintptr_t va = st->dsi[i].va;
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_BASE), pa32);
-        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_LEN), 4u);
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_LEN), bytes);
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_TRIG_DMA), 1u);
     }
 
@@ -372,6 +379,19 @@ bool sendDualDsiDcsShort(StandbyState *st, uint8_t dcsCmd, bool inVideoMode) {
     IOLog("sheng disp standby: DCS 0x%02x timeout (vid=%u dsi0=%u dsi1=%u %llu us)\n",
           dcsCmd, inVideoMode ? 1u : 0u, done[0] ? 1u : 0u, done[1] ? 1u : 0u, us);
     return false;
+}
+
+// One 4-byte MIPI DCS short write (0 params).
+bool sendDualDsiDcsShort(StandbyState *st, uint8_t dcsCmd, bool inVideoMode) {
+    const uint32_t word = sheng_dsi_pack_dcs_short_u32(0u, dcsCmd, 0, 0u, 1);
+    uint8_t packet[4];
+    memcpy(packet, &word, sizeof packet);
+    return sendDualDsiPacket(st, packet, sizeof packet, inVideoMode, dcsCmd);
+}
+
+// ShengPanelPower.cpp's sender for the cold power-up: LP command mode, both links; 0 when sent.
+int panelSend(void *ctx, const uint8_t *packet, uint32_t bytes) {
+    return sendDualDsiPacket(static_cast<StandbyState *>(ctx), packet, bytes, false, packet[2] & 0x3fu) ? 0 : -1;
 }
 
 void dsiSwReset(StandbyState *st, unsigned i) {
@@ -667,6 +687,10 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks) {
     dsiSwReset(st, 0u);
     dsiSwReset(st, 1u);
 
+    // 4b. kern.unixnu_panel_bias_sleep (TODO-3.3): the panel's bias off now that it sleeps and nothing scans out to it
+    //     (ShengPanelPower.cpp; the wake brings it up from cold).
+    if (&sheng_panel_power_wanted && sheng_panel_power_wanted(st->inSystemSleep ? 1 : 0)) (void)sheng_panel_power_off();
+
     // 5. Stage 1D (disp-standby=3): gate active DISP_CC branch clocks (never AHB / MDSS_GDSC).
     if (gateClocks) {
         if (!gateDispCcClocks(st)) {
@@ -703,6 +727,12 @@ bool executeExitStandby(StandbyState *st) {
              sheng_dsi_ctrl_for_lp_cmd(st->savedDsiCtrl[i]));
     }
     IODelay(200);
+
+    // 2b. A panel whose bias went off comes up from cold first: rails, reset pulses, init sequence with the DSC picture parameter set
+    //     (ShengPanelPower.cpp, as Linux's nt36532e_prepare); the sleep-out and display-on below finish it.
+    if (&sheng_panel_power_is_off && sheng_panel_power_is_off() && &sheng_panel_power_on) {
+        if (sheng_panel_power_on(panelSend, st) != 0) ok = false;
+    }
 
     // 3. Send Dual-DSI LP DCS 0x11 (SLEEP_OUT) -> 120 ms -> 0x29 (DISPLAY_ON) -> 20 ms.
     if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_EXIT_SLEEP_MODE, false)) {
@@ -1095,6 +1125,9 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) {
         thread_block(THREAD_CONTINUE_NULL);
         IOLockLock(st->lock);
     }
+    // A screen already off before the sleep began entered its standby awake: kern.unixnu_panel_bias_sleep=1 takes the bias off now
+    // (the panel is in SLEEP_IN and the worker idle; only the rails and the reset move).
+    if (st->state == SHENG_DISP_STATE_ASLEEP && &sheng_panel_power_wanted && sheng_panel_power_wanted(1)) (void)sheng_panel_power_off();
     IOLockUnlock(st->lock);
 }
 

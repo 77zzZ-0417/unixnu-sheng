@@ -740,6 +740,23 @@ static const char d_sleep_system[] BDE_DC =
     "System-level sleep: 1=RPMh sleep/wake sets, 2=lid PDC wake pin, 4=also drop xo.lvl (with 1); 0=off";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_system, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_system, "I", d_sleep_system);
+extern int sheng_panel_power_control(int set, int value) __attribute__((weak_import));
+extern int sheng_panel_power_stats(uint32_t out[8]) __attribute__((weak_import));
+static int unixnu_panel_bias_sleep SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_panel_power_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_panel_power_control(0, 0);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int rc = sheng_panel_power_control(1, value);
+  return rc == -2 ? EINVAL : rc == -1 ? ENOMEM : rc ? ENODEV : 0;
+}
+static const char d_panel_bias_sleep[] BDE_DC =
+    "Panel bias off in standby (0=keep, 1=only for platform sleep, 2=every screen-off); the wake powers the panel up from cold";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_bias_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_panel_bias_sleep, "I", d_panel_bias_sleep);
 
 extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
 static int unixnu_ufs_ah8 SYSCTL_HANDLER_ARGS {
@@ -1477,6 +1494,12 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       static const char f_ssy[] BL_DC_STR =
         "[sleep sys] en=%d sets=%u cleared=%u votes=%u pdc=0x%x lid_armed=%u lid_wakes=%u err=%d awake_irq=%u\n";
       DD_PUT(f_ssy, sheng_sleep_system_control(0, 0), sy[0], sy[1], sy[2], sy[3], sy[4], sy[5], (int32_t)sy[6], sy[7]);
+  if (&sheng_panel_power_stats && &sheng_panel_power_control) {
+    uint32_t pp[8];
+    if (sheng_panel_power_stats(pp)) {
+      static const char f_pp[] BL_DC_STR =
+        "[panel power] en=%d cuts=%u cold_ups=%u inits=%u init_fail=%u fail_at=%u refused=%u up_ms=%u pps=%d\n";
+      DD_PUT(f_pp, sheng_panel_power_control(0, 0), pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6], (int32_t)pp[7]);
     }
   }
   if (&armcpu_stats_row) {
