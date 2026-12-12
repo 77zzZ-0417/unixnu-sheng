@@ -1511,12 +1511,16 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       static const char f_ssy[] BL_DC_STR =
         "[sleep sys] en=%d sets=%u cleared=%u votes=%u pdc=0x%x lid_armed=%u lid_wakes=%u err=%d awake_irq=%u\n";
       DD_PUT(f_ssy, sheng_sleep_system_control(0, 0), sy[0], sy[1], sy[2], sy[3], sy[4], sy[5], (int32_t)sy[6], sy[7]);
+    }
+  }
   if (&sheng_panel_power_stats && &sheng_panel_power_control) {
     uint32_t pp[8];
     if (sheng_panel_power_stats(pp)) {
       static const char f_pp[] BL_DC_STR =
         "[panel power] en=%d cuts=%u cold_ups=%u inits=%u init_fail=%u fail_at=%u refused=%u up_ms=%u pps=%d\n";
       DD_PUT(f_pp, sheng_panel_power_control(0, 0), pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6], (int32_t)pp[7]);
+    }
+  }
   if (&native_legacy_layers_stats && &native_legacy_layers_control) {
     uint32_t dl[8];
     if (native_legacy_layers_stats(dl) && dl[0] > 1) {
