@@ -669,6 +669,23 @@ static const char d_bright_save[] BDE_DC = "Bright-screen CPU/DDR/GPU idle power
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_bright_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_bright_save, "I", d_bright_save);
 
+extern volatile uint32_t native_ufs_readv_enabled __attribute__((weak_import));
+static int unixnu_ufs_readv SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&native_ufs_readv_enabled) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&native_ufs_readv_enabled, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || value > 1) return EINVAL;
+  __atomic_store_n(&native_ufs_readv_enabled, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_ufs_readv[] BDE_DC = "Pipelined UFS store reads for RamBlock (1=several runs in flight, 0=one at a time)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_readv, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_ufs_readv, "I", d_ufs_readv);
+
 extern volatile uint32_t sheng_wifi_sleep_off_enabled __attribute__((weak_import));
 extern volatile uint32_t sheng_wifi_sleep_stats[4] __attribute__((weak_import));
 static int unixnu_wifi_sleep_off SYSCTL_HANDLER_ARGS {
