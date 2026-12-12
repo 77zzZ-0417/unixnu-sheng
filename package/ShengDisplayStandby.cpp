@@ -24,7 +24,8 @@ int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx, 
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
 bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
-extern volatile uint32_t sheng_desktop_calm __attribute__((weak_import));   // CpuFreqProbe.cpp, DFPS desktop mode
+extern volatile uint32_t sheng_gpu_work_mhz __attribute__((weak_import));        // GpuPowerProbe.cpp, DFPS game detection
+extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));    // GopFramebuffer, [3] scanout latches over 50 ms
 void sheng_battery_charge_limit_refresh(void) __attribute__((weak_import));
 }
 
@@ -79,6 +80,22 @@ struct StandbyState {
     volatile uint64_t lastActivityAbs;
     volatile uint64_t lastHidAbs;      // HID input only (DFPS desktop mode); lastActivityAbs also moves on every flip
     uint32_t lastHidCount;
+    // DFPS v3: the policy (ShengDisplayStandby.h sheng_disp_dfps_decide), and switches applied in the INTF_1 VSYNC IRQ so both
+    // interfaces change in the same vertical blank. The worker posts dfpsRequest (1 to 60 Hz, 2 to 120 Hz, 3 DSI AVR support off) and
+    // sleeps on dfpsDoneEvent for at most 100 ms; dfpsIrqHold keeps the VSYNC interrupt enabled meanwhile. dsiAvrOn: DSI AVR support is
+    // set once, at the first entry, and kept while DFPS may switch.
+    sheng_disp_dfps_policy dfpsPolicy;
+    uint64_t dfpsLastEvalAbs;
+    volatile uint32_t dfpsRequest;
+    volatile uint32_t dfpsIrqBusy;
+    volatile uint32_t dfpsIrqHold;
+    uint32_t dfpsDoneEvent;
+    bool dsiAvrOn;
+    uint32_t dfpsLatchesAtSwitch;
+    uint64_t dfpsSwitchAbs;
+    volatile uint32_t dfpsIrqApplied;
+    uint32_t dfpsTimeouts;
+    uint32_t dfpsFaults;
 
     // T3-1 Hardware DPU VBlank IRQ (GIC_SPI 83 -> MDSS -> MDP INTF_1 VSYNC bit 27)
     bool vblankEnabled;
@@ -231,6 +248,10 @@ void sampleAuditLocked(StandbyState *st) {
     }
     a.dfps_mode = st->dfpsMode;
     a.dfps_active = st->dfpsActive ? 1u : 0u;
+    a.dfps_irq_applied = __atomic_load_n(&st->dfpsIrqApplied, __ATOMIC_RELAXED);
+    a.dfps_timeouts = st->dfpsTimeouts;
+    a.dfps_faults = st->dfpsFaults;
+    a.dfps_dsi_avr = st->dsiAvrOn ? 1u : 0u;
     a.vblank_enabled = st->vblankEnabled ? 1u : 0u;
     a.vblank_armed = __atomic_load_n(&st->vblankWanted, __ATOMIC_RELAXED) ? 1u : 0u;
     a.vblank_suspended = __atomic_load_n(&st->vblankSuspended, __ATOMIC_RELAXED) ? 1u : 0u;
@@ -423,6 +444,7 @@ bool ungateDispCcClocks(StandbyState *st) {
 
 
 // ---- T3-1 Hardware DPU VBlank IRQ helpers ----
+void dfpsIrqApply(StandbyState *st);
 void mdssVblankIrq(void *ctx) {
     StandbyState *st = static_cast<StandbyState *>(ctx);
     if (!st || __atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) != 0u ||
@@ -441,6 +463,7 @@ void mdssVblankIrq(void *ctx) {
     const uint32_t mdpSt = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_STATUS);
     if ((mdpSt & SHENG_DISP_MDP_IRQ_INTF1_VSYNC) != 0u) {
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        if (__atomic_load_n(&st->dfpsRequest, __ATOMIC_ACQUIRE) != 0u) dfpsIrqApply(st);
         __atomic_store_n(&st->lastVblankAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_fetch_add(&st->vblankIrqs, 1ull, __ATOMIC_RELAXED);
         void (*cb)(void *) = __atomic_load_n(&st->vblankCb, __ATOMIC_ACQUIRE);
@@ -489,20 +512,23 @@ uint32_t currentHidActivity() {
     return n;
 }
 
-void applyDfpsHw(StandbyState *st, bool enableLow) {
-    if (!st || st->clocksGated || !st->mdp.va || !st->dsi[0].va || !st->dsi[1].va) return;
+// INTF_1/INTF_2 AVR for one rate, written back to back. DSI AVR support (VID_CFG0 bit 29) is set once, at the first entry, inside the same
+// vertical blank, and kept while DFPS may switch: v2 rewrote it on every switch while the video engine ran. Called from the VSYNC IRQ
+// (dfpsIrqApply) or, on the panel-off path, synchronously.
+void applyDfpsIntf(StandbyState *st, bool enableLow) {
+    if (!st || st->clocksGated || !st->baselineSaved || !st->mdp.va || !st->dsi[0].va || !st->dsi[1].va) return;
     if (enableLow == st->dfpsActive) return;
-    if (!captureBaselineIfNeeded(st)) return;
     const uint32_t baseLines = sheng_disp_dfps_base_vtotal_lines(st->savedBaseHsync, st->savedBaseVp);
     const uint32_t avrVtot = sheng_disp_dfps_avr_vtotal(st->savedBaseHsync, st->savedBaseVp);
+    const uint32_t intfs[2] = {SHENG_DISP_INTF1_OFF, SHENG_DISP_INTF2_OFF};
     if (enableLow) {
         if (avrVtot == 0u) return;
-        // Enable AVR support in Dual-DSI VID_CFG0 bit 29, then configure INTF_1/INTF_2 AVR continuous 60.3 Hz.
-        for (unsigned i = 0; i < 2; ++i) {
-            wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_VID_CFG0),
-                 st->savedDsiVidCfg0[i] | SHENG_DSI_VID_CFG0_AVR_EN);
+        if (!st->dsiAvrOn) {
+            for (unsigned i = 0; i < 2; ++i) {
+                wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_VID_CFG0), st->savedDsiVidCfg0[i] | SHENG_DSI_VID_CFG0_AVR_EN);
+            }
+            st->dsiAvrOn = true;
         }
-        const uint32_t intfs[2] = {SHENG_DISP_INTF1_OFF, SHENG_DISP_INTF2_OFF};
         for (unsigned i = 0; i < 2; ++i) {
             wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_VTOTAL, avrVtot);
             wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_MODE, 0u);
@@ -512,20 +538,77 @@ void applyDfpsHw(StandbyState *st, bool enableLow) {
         __atomic_store_n(&st->dfpsHwActive, 1u, __ATOMIC_RELEASE);
         ++st->audit.dfps_enters;
     } else {
-        // Restore base vtotal + pulse AVR_TRIGGER while AVR is enabled so any extended blanking exits immediately to 120.6 Hz, then disable AVR.
-        const uint32_t intfs[2] = {SHENG_DISP_INTF1_OFF, SHENG_DISP_INTF2_OFF};
+        // Base vtotal and a trigger while AVR is still enabled end any extended blanking at once, then AVR off.
         for (unsigned i = 0; i < 2; ++i) {
             if (baseLines != 0u) wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_VTOTAL, baseLines);
             wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_TRIGGER, 1u);
             wr32(st->mdp.va, intfs[i] + SHENG_DISP_INTF_AVR_CONTROL, 0u);
         }
-        for (unsigned i = 0; i < 2; ++i) {
-            wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_VID_CFG0), st->savedDsiVidCfg0[i]);
-        }
         st->dfpsActive = false;
         __atomic_store_n(&st->dfpsHwActive, 0u, __ATOMIC_RELEASE);
         ++st->audit.dfps_exits;
     }
+}
+
+void dfpsDsiAvrOff(StandbyState *st) {
+    if (!st || !st->dsiAvrOn || st->clocksGated || !st->dsi[0].va || !st->dsi[1].va) return;
+    for (unsigned i = 0; i < 2; ++i) {
+        wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_VID_CFG0), st->savedDsiVidCfg0[i]);
+    }
+    st->dsiAvrOn = false;
+}
+
+// In the INTF_1 VSYNC IRQ: apply a posted request in this vertical blank. dfpsIrqBusy lets a canceller wait for an apply in flight.
+void dfpsIrqApply(StandbyState *st) {
+    __atomic_store_n(&st->dfpsIrqBusy, 1u, __ATOMIC_SEQ_CST);
+    const uint32_t req = __atomic_exchange_n(&st->dfpsRequest, 0u, __ATOMIC_ACQ_REL);
+    if (req != 0u && !st->clocksGated && st->baselineSaved) {
+        if (req == 3u) dfpsDsiAvrOff(st);
+        else applyDfpsIntf(st, req == 1u);
+        __atomic_fetch_add(&st->dfpsIrqApplied, 1u, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&st->dfpsIrqBusy, 0u, __ATOMIC_RELEASE);
+    if (req != 0u) thread_wakeup(reinterpret_cast<event_t>(&st->dfpsDoneEvent));
+}
+
+// Cancels a posted request; returns true when the IRQ had already taken it (then also waits for that apply to finish).
+bool dfpsCancelRequest(StandbyState *st) {
+    const bool taken = __atomic_exchange_n(&st->dfpsRequest, 0u, __ATOMIC_ACQ_REL) == 0u;
+    for (unsigned spins = 0; __atomic_load_n(&st->dfpsIrqBusy, __ATOMIC_ACQUIRE) != 0u && spins < 2000u; ++spins) IODelay(1);
+    return taken;
+}
+
+void vblankApplyHw(StandbyState *st, bool enable);
+// Worker, st->lock held: post a request for the next VSYNC and wait up to 100 ms (the lock is dropped while waiting). Without a working
+// VSYNC interrupt nothing switches: the rate never changes outside a vertical blank. Returns whether the switch was applied.
+bool dfpsPostLocked(StandbyState *st, uint32_t req) {
+    if (!st->vblankEnabled || __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) != 0u || st->clocksGated) {
+        return false;
+    }
+    __atomic_store_n(&st->dfpsIrqHold, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&st->vblankWanted, __ATOMIC_ACQUIRE) == 0u) vblankApplyHw(st, true);
+    __atomic_store_n(&st->dfpsRequest, req, __ATOMIC_RELEASE);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+    while (__atomic_load_n(&st->dfpsRequest, __ATOMIC_ACQUIRE) != 0u) {
+        if (IOLockSleepDeadline(st->lock, &st->dfpsDoneEvent, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+    }
+    const bool applied = dfpsCancelRequest(st);
+    __atomic_store_n(&st->dfpsIrqHold, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&st->vblankWanted, __ATOMIC_ACQUIRE) == 0u &&
+        __atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) == 0u && !st->clocksGated) {
+        vblankApplyHw(st, false);
+    }
+    if (!applied) ++st->dfpsTimeouts;
+    return applied;
+}
+
+// Panel-off path: nothing may stay in flight; AVR off and DSI AVR support back to its boot value now (the panel is about to stop).
+void dfpsDisableSync(StandbyState *st) {
+    (void)dfpsCancelRequest(st);
+    if (st->dfpsActive) applyDfpsIntf(st, false);
+    dfpsDsiAvrOff(st);
 }
 // Executes Stage 1C (and Stage 1D if gateClocks) sleep entry without holding st->lock across sleeps.
 bool executeEnterStandby(StandbyState *st, bool gateClocks) {
@@ -534,7 +617,7 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks) {
         return false;
     }
     // Always exit AVR DFPS and mask DPU VBlank IRQ before touching panel/clocks.
-    if (st->dfpsActive) applyDfpsHw(st, false);
+    dfpsDisableSync(st);
     vblankSuspend(st);
 
     // 1. Send Dual-DSI LP DCS 0x28 (DISPLAY_OFF) in BLLP -> 50 ms.
@@ -721,27 +804,46 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                 __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
                 thread_wakeup(reinterpret_cast<event_t>(&st->awakeEvent));
             }
-            // Evaluate T3-2 AVR DFPS while awake (zero overhead when dfpsMode == 0).
-            if (st->state == SHENG_DISP_STATE_AWAKE && (st->dfpsMode != SHENG_DISP_DFPS_OFF || st->dfpsActive)) {
+            // Evaluate T3-2 AVR DFPS while awake (zero overhead when dfpsMode == 0 and nothing is left to undo).
+            if (st->state == SHENG_DISP_STATE_AWAKE &&
+                (st->dfpsMode != SHENG_DISP_DFPS_OFF || st->dfpsActive || st->dsiAvrOn)) {
                 const uint32_t hidNow = currentHidActivity();
                 if (hidNow != st->lastHidCount) {
                     st->lastHidCount = hidNow;
-                    const uint64_t nowAbs = mach_absolute_time();
-                    __atomic_store_n(&st->lastActivityAbs, nowAbs, __ATOMIC_RELEASE);
-                    __atomic_store_n(&st->lastHidAbs, nowAbs, __ATOMIC_RELEASE);
+                    const uint64_t hidAbs = mach_absolute_time();
+                    __atomic_store_n(&st->lastActivityAbs, hidAbs, __ATOMIC_RELEASE);
+                    __atomic_store_n(&st->lastHidAbs, hidAbs, __ATOMIC_RELEASE);
                 }
+                const uint64_t nowAbs = mach_absolute_time();
+                uint64_t nowNs = 0;
+                absolutetime_to_nanoseconds(nowAbs, &nowNs);
+                const uint64_t nowMs = nowNs / 1000000ull;
+                const uint64_t dtMs = st->dfpsLastEvalAbs ? (elapsedUs(st->dfpsLastEvalAbs) / 1000ull) : 0ull;
+                st->dfpsLastEvalAbs = nowAbs;
                 const uint64_t lastAct = __atomic_load_n(&st->lastActivityAbs, __ATOMIC_ACQUIRE);
                 const uint64_t idleMs = lastAct ? (elapsedUs(lastAct) / 1000ull) : 0ull;
                 const uint64_t lastHid = __atomic_load_n(&st->lastHidAbs, __ATOMIC_ACQUIRE);
                 const uint64_t hidIdleMs = lastHid ? (elapsedUs(lastHid) / 1000ull) : 0ull;
-                const int desktopActive = (&sheng_desktop_calm &&
-                                           __atomic_load_n(&sheng_desktop_calm, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
-                const int gpuAct = (&sheng_sched_has_active_gpu_render && sheng_sched_has_active_gpu_render()) ? 1 : 0;
-                const bool wantLow = sheng_disp_dfps_want_low_ex(
-                    st->dfpsMode, st->state, st->wantOff ? 1 : 0, st->inSystemSleep ? 1 : 0, gpuAct, idleMs,
-                    desktopActive, hidIdleMs) != 0;
-                if (wantLow != st->dfpsActive) {
-                    applyDfpsHw(st, wantLow);
+                const uint32_t gpuWork = &sheng_gpu_work_mhz ? __atomic_load_n(&sheng_gpu_work_mhz, __ATOMIC_RELAXED) : 0u;
+                // Scanout watchdog: latches over 50 ms right after a switch mean the panel or the scanout lost step; DFPS goes off.
+                if (st->dfpsSwitchAbs && &native_legacy_direct && st->dfpsMode != SHENG_DISP_DFPS_OFF &&
+                    sheng_disp_dfps_fault(st->dfpsLatchesAtSwitch, native_legacy_direct[3], elapsedUs(st->dfpsSwitchAbs) / 1000ull)) {
+                    st->dfpsMode = SHENG_DISP_DFPS_OFF;
+                    ++st->dfpsFaults;
+                    IOLog("sheng disp dfps: scanout latches over 50 ms after a rate switch, DFPS turned off\n");
+                }
+                const bool wantLow = sheng_disp_dfps_decide(
+                    &st->dfpsPolicy, st->dfpsMode, st->state, st->wantOff ? 1 : 0, st->inSystemSleep ? 1 : 0,
+                    st->dfpsActive ? 1 : 0, nowMs, dtMs, idleMs, hidIdleMs, gpuWork) != 0;
+                uint32_t req = 0u;
+                if (wantLow != st->dfpsActive) req = wantLow ? 1u : 2u;
+                else if (!wantLow && st->dfpsMode == SHENG_DISP_DFPS_OFF && st->dsiAvrOn) req = 3u;
+                if (req != 0u && captureBaselineIfNeeded(st) && dfpsPostLocked(st, req)) {
+                    if (req != 3u) {
+                        sheng_disp_dfps_note_switch(&st->dfpsPolicy, nowMs);
+                        st->dfpsSwitchAbs = mach_absolute_time();
+                        st->dfpsLatchesAtSwitch = &native_legacy_direct ? native_legacy_direct[3] : 0u;
+                    }
                     sampleAuditLocked(st);
                     st->cachedRow = st->audit;
                 }
@@ -1030,10 +1132,9 @@ extern "C" void sheng_disp_dfps_note_activity(void) {
     if (!st) return;
     __atomic_store_n(&st->lastActivityAbs, mach_absolute_time(), __ATOMIC_RELEASE);
     if (__builtin_expect(__atomic_load_n(&st->dfpsHwActive, __ATOMIC_ACQUIRE) != 0u, 0)) {
-        // DESKTOP mode keeps 60 Hz through flips while the desktop is calm: no wakeup per frame (the worker hears of calm ending from
-        // sheng_disp_dfps_desktop_changed).
-        if (__atomic_load_n(&st->dfpsMode, __ATOMIC_RELAXED) == SHENG_DISP_DFPS_DESKTOP && &sheng_desktop_calm &&
-            __atomic_load_n(&sheng_desktop_calm, __ATOMIC_ACQUIRE) != 0u) return;
+        // DESKTOP mode keeps 60 Hz through frames: no wakeup per frame (HID wakes the worker through sheng_disp_dfps_desktop_changed,
+        // and it polls every 100 ms).
+        if (__atomic_load_n(&st->dfpsMode, __ATOMIC_RELAXED) == SHENG_DISP_DFPS_DESKTOP) return;
         thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     }
 }
@@ -1061,6 +1162,8 @@ extern "C" void sheng_dpu_vblank_arm(bool enable) {
     const uint32_t prev = __atomic_exchange_n(&st->vblankWanted, want, __ATOMIC_ACQ_REL);
     if (prev == want) return;
     if (__atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) == 0u && !st->clocksGated) {
+        // A DFPS switch waiting for the next VSYNC keeps the interrupt on; the worker turns it off after.
+        if (!enable && __atomic_load_n(&st->dfpsIrqHold, __ATOMIC_ACQUIRE) != 0u) return;
         vblankApplyHw(st, enable);
     }
 }

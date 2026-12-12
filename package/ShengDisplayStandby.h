@@ -343,7 +343,7 @@ enum sheng_disp_dfps_mode {
     SHENG_DISP_DFPS_OFF      = 0u,
     SHENG_DISP_DFPS_AUTO     = 1u,
     SHENG_DISP_DFPS_FORCE_60 = 2u,
-    SHENG_DISP_DFPS_DESKTOP  = 3u,   // AUTO, plus 60 Hz during light continuous desktop compositing (sheng_disp_dfps_want_low_ex)
+    SHENG_DISP_DFPS_DESKTOP  = 3u,   // AUTO, plus 60 Hz through frames without HID input (sheng_disp_dfps_decide)
     SHENG_DISP_DFPS_MAX      = 3u,
 };
 
@@ -385,27 +385,78 @@ static inline int sheng_disp_dfps_want_low(
     return idle_ms >= SHENG_DISP_DFPS_IDLE_MS ? 1 : 0;
 }
 
-// DESKTOP mode: AUTO's idle rule, plus 60 Hz while frames keep coming as long as the desktop is calm (CpuFreqProbe.cpp sheng_desktop_calm:
-// no HID boost, no sustained render workload, panel on) and no HID input came for SHENG_DISP_DFPS_HID_HOLD_MS, whatever the load. The
-// compositor paces itself on the hardware VBlank, so a passive animation (a spinner, scrolling credits) is composited 60 times a second
-// instead of 120. Any HID input or a game ends it at once. Other modes ignore the extra inputs (`desktop_active` is the calm flag).
-#define SHENG_DISP_DFPS_HID_HOLD_MS 500u
-static inline int sheng_disp_dfps_want_low_ex(
+// DFPS v3 policy. v2 followed load-derived signals, which see their own effect: on hardware a Music animation counted as a render workload
+// at 120 Hz and not at 60 Hz, so the rate flipped about once a second (143 switches in 1.5 min) and the panel corrupted. Now:
+//  - exits to 120 Hz are immediate (HID input, panel off, sleep, a game, AUTO's next frame); entries to 60 Hz wait until the last switch is
+//    SHENG_DISP_DFPS_DWELL_MS old, so the rate changes at most about once per dwell without input;
+//  - DESKTOP goes to 60 Hz through frames once no HID input came for SHENG_DISP_DFPS_DESKTOP_HID_IDLE_MS, and AUTO only without frames;
+//  - a game is GPU work (MHz at 100% busy, clock independent) averaging >= SHENG_DISP_DFPS_GAME_MHZ over ~1 s, held for
+//    SHENG_DISP_DFPS_GAME_HOLD_MS. A GPU-bound game keeps its work at either rate; a desktop animation (Music: ~200 MHz) stays far below.
+#define SHENG_DISP_DFPS_DWELL_MS 3000u
+#define SHENG_DISP_DFPS_DESKTOP_HID_IDLE_MS 2000u
+#define SHENG_DISP_DFPS_GAME_MHZ 400u
+#define SHENG_DISP_DFPS_GAME_TAU_MS 1000u
+#define SHENG_DISP_DFPS_GAME_HOLD_MS 10000u
+struct sheng_disp_dfps_policy {
+    uint32_t gpu_x16;
+    uint32_t switched;
+    uint64_t game_until_ms;
+    uint64_t last_switch_ms;
+};
+
+static inline int sheng_disp_dfps_decide(
+    struct sheng_disp_dfps_policy *p,
     uint32_t dfps_mode,
     uint32_t standby_state,
     int want_off,
     int in_system_sleep,
-    int active_gpu_render,
+    int low_now,
+    uint64_t now_ms,
+    uint64_t dt_ms,
     uint64_t idle_ms,
-    int desktop_active,
-    uint64_t hid_idle_ms)
+    uint64_t hid_idle_ms,
+    uint32_t gpu_work_mhz)
 {
-    if (dfps_mode != SHENG_DISP_DFPS_DESKTOP) {
-        return sheng_disp_dfps_want_low(dfps_mode, standby_state, want_off, in_system_sleep, active_gpu_render, idle_ms);
+    if (!p) return 0;
+    const uint32_t work = gpu_work_mhz > 4000u ? 4000u : gpu_work_mhz;
+    if (dt_ms >= SHENG_DISP_DFPS_GAME_TAU_MS) {
+        p->gpu_x16 = work * 16u;
+    } else {
+        const int64_t target = (int64_t)work * 16;
+        const int64_t next = (int64_t)p->gpu_x16 + (target - (int64_t)p->gpu_x16) * (int64_t)dt_ms / (int64_t)SHENG_DISP_DFPS_GAME_TAU_MS;
+        p->gpu_x16 = next < 0 ? 0u : (uint32_t)next;
     }
-    if (standby_state != SHENG_DISP_STATE_AWAKE || want_off || in_system_sleep || active_gpu_render) return 0;
-    if (idle_ms >= SHENG_DISP_DFPS_IDLE_MS) return 1;
-    return (desktop_active && hid_idle_ms >= SHENG_DISP_DFPS_HID_HOLD_MS) ? 1 : 0;
+    if (p->gpu_x16 / 16u >= SHENG_DISP_DFPS_GAME_MHZ) p->game_until_ms = now_ms + SHENG_DISP_DFPS_GAME_HOLD_MS;
+    const int game = now_ms < p->game_until_ms ? 1 : 0;
+    if (dfps_mode == SHENG_DISP_DFPS_OFF || standby_state != SHENG_DISP_STATE_AWAKE || want_off || in_system_sleep) return 0;
+    if (dfps_mode == SHENG_DISP_DFPS_FORCE_60) return 1;
+    int want;
+    if (dfps_mode == SHENG_DISP_DFPS_DESKTOP) {
+        want = (idle_ms >= SHENG_DISP_DFPS_IDLE_MS || hid_idle_ms >= SHENG_DISP_DFPS_DESKTOP_HID_IDLE_MS) && !game;
+    } else {
+        want = idle_ms >= SHENG_DISP_DFPS_IDLE_MS && !game;
+    }
+    if (!want) return 0;
+    if (low_now) return 1;
+    if (p->switched && now_ms - p->last_switch_ms < SHENG_DISP_DFPS_DWELL_MS) return 0;
+    return 1;
+}
+
+static inline void sheng_disp_dfps_note_switch(struct sheng_disp_dfps_policy *p, uint64_t now_ms)
+{
+    if (!p) return;
+    p->switched = 1u;
+    p->last_switch_ms = now_ms;
+}
+
+// Scanout watchdog after a switch: GopFramebuffer counts direct-scanout latches over 50 ms (native_legacy_direct[3]); 0 in normal use.
+// SHENG_DISP_DFPS_FAULT_LATCHES more of them within SHENG_DISP_DFPS_FAULT_WINDOW_MS of a switch turn DFPS off.
+#define SHENG_DISP_DFPS_FAULT_LATCHES 3u
+#define SHENG_DISP_DFPS_FAULT_WINDOW_MS 3000u
+static inline int sheng_disp_dfps_fault(uint32_t latches_at_switch, uint32_t latches_now, uint64_t ms_since_switch)
+{
+    return ms_since_switch <= SHENG_DISP_DFPS_FAULT_WINDOW_MS &&
+           (uint32_t)(latches_now - latches_at_switch) >= SHENG_DISP_DFPS_FAULT_LATCHES;
 }
 
 // ---- Read-only hardware audit + Stage 1C/1D runtime telemetry snapshot ----
@@ -475,6 +526,10 @@ struct sheng_disp_standby_audit {
     uint32_t dfps_avr_ctrl;
     uint32_t dfps_enters;
     uint32_t dfps_exits;
+    uint32_t dfps_irq_applied;   // switches applied in the VSYNC IRQ
+    uint32_t dfps_timeouts;      // requests no VSYNC took within 100 ms (not applied)
+    uint32_t dfps_faults;        // scanout watchdog trips (DFPS turned off)
+    uint32_t dfps_dsi_avr;       // DSI AVR support currently set
     uint32_t vblank_enabled;
     uint32_t vblank_armed;
     uint32_t vblank_suspended;
@@ -523,9 +578,10 @@ static inline unsigned sheng_disp_standby_format_row(
             a->dma_pa, a->saved_cbcr_mask);
     } else if (row_index == 5u) {
         n = snprintf(out, cap,
-            "[disp dfps] mode=%u active=%u hz=%u/120 vtot=%u avr_ctl=0x%x enter=%u exit=%u vid0=0x%x",
+            "[disp dfps] mode=%u active=%u hz=%u/120 vtot=%u avr_ctl=0x%x enter=%u exit=%u vid0=0x%x irq=%u to=%u fault=%u dsi_avr=%u",
             a->dfps_mode, a->dfps_active, a->dfps_active ? 60u : 120u,
-            a->dfps_vtotal, a->dfps_avr_ctrl, a->dfps_enters, a->dfps_exits, a->dsi[0].vid_cfg0);
+            a->dfps_vtotal, a->dfps_avr_ctrl, a->dfps_enters, a->dfps_exits, a->dsi[0].vid_cfg0,
+            a->dfps_irq_applied, a->dfps_timeouts, a->dfps_faults, a->dfps_dsi_avr);
     } else if (row_index == 6u) {
         n = snprintf(out, cap,
             "[disp vblank] en=%u armed=%u susp=%u fault=%u irqs=%llu spur=%u",

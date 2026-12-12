@@ -225,20 +225,59 @@ static void test_dfps_and_vblank_constants(void)
     CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_SLEEPING, 0, 0, 0, 5000u) == 0);
     CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_FORCE_60, SHENG_DISP_STATE_AWAKE, 0, 0, 1, 0u) == 1);
     CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_FORCE_60, SHENG_DISP_STATE_AWAKE, 1, 0, 0, 0u) == 0);
-    // DESKTOP (3): the AUTO idle rule, plus 60 Hz while frames keep coming in the sticky desktop-compositing state with no HID input for
-    // 500 ms; a game, HID input, panel off and sleep keep 120 Hz. Other modes ignore the desktop inputs.
+    // DFPS v3 policy (sheng_disp_dfps_decide): exits are immediate, entries wait 3 s after the last switch; DESKTOP goes to 60 Hz through
+    // frames once no HID input came for 2 s; a game is GPU work >= 400 MHz (clock independent, ~1 s average) and holds 120 Hz for 10 s.
     CHECK(SHENG_DISP_DFPS_DESKTOP == 3u && SHENG_DISP_DFPS_MAX == 3u);
-    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 0u, 1, 600u) == 1);
-    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 0u, 1, 499u) == 0);
-    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 0u, 0, 5000u) == 0);
-    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 1000u, 0, 0u) == 1);
-    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 1, 5000u, 1, 5000u) == 0);
-    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 1, 0, 0, 5000u, 1, 5000u) == 0);
-    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 1, 0, 5000u, 1, 5000u) == 0);
-    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_SLEEPING, 0, 0, 0, 5000u, 1, 5000u) == 0);
-    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 0u, 1, 5000u) == 0);
-    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 1000u, 0, 0u) == 1);
-    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_OFF, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 5000u, 1, 5000u) == 0);
+    {
+        struct sheng_disp_dfps_policy p;
+        memset(&p, 0, sizeof p);
+        // DESKTOP, frames every poll (idle 0), no HID for 2.5 s, light GPU: low at once (never switched before).
+        CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 100000u, 100u, 0u, 2500u, 200u) == 1);
+        sheng_disp_dfps_note_switch(&p, 100000u);
+        // Stays low through frames; the Music-like feedback (work 200 at 60 Hz, 260 at 120 Hz) never makes it a game.
+        for (uint64_t t = 100100u; t < 120000u; t += 100u)
+            CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 1, t, 100u, 0u, 2500u + (t - 100000u),
+                                         (t / 100u) % 2u ? 200u : 260u) == 1);
+        // HID: back to 120 Hz at once, dwell or not.
+        CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 1, 120100u, 100u, 0u, 50u, 200u) == 0);
+        sheng_disp_dfps_note_switch(&p, 120100u);
+        // No HID for 2 s again, but the last switch was under 3 s ago: stays 120 until the dwell ends.
+        CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 122200u, 100u, 0u, 2100u, 200u) == 0);
+        CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 123000u, 100u, 0u, 2900u, 200u) == 0);
+        CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 123100u, 100u, 0u, 3000u, 200u) == 1);
+        sheng_disp_dfps_note_switch(&p, 123100u);
+        // A game (650 MHz of work) leaves 60 Hz within about a second, even without HID, and holds 120 Hz for 10 s after it stops.
+        int left = 0;
+        uint64_t t = 123200u;
+        for (; t < 126000u && !left; t += 100u)
+            left = sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 1, t, 100u, 0u, 9000u, 650u) == 0;
+        CHECK(left && t <= 124500u);
+        sheng_disp_dfps_note_switch(&p, t);
+        for (uint64_t u = t + 100u; u < t + 9000u; u += 100u)
+            CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, u, 100u, 0u, 9000u, 100u) == 0);
+        int back = 0;
+        for (uint64_t u = t + 9000u; u < t + 14000u && !back; u += 100u)
+            back = sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, u, 100u, 0u, 9000u, 100u);
+        CHECK(back);
+        // Hard conditions: 120 Hz at once.
+        CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 1, 0, 1, 200000u, 100u, 5000u, 5000u, 100u) == 0);
+        CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 1, 1, 200000u, 100u, 5000u, 5000u, 100u) == 0);
+        CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_SLEEPING, 0, 0, 1, 200000u, 100u, 5000u, 5000u, 100u) == 0);
+        CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_OFF, SHENG_DISP_STATE_AWAKE, 0, 0, 1, 200000u, 100u, 5000u, 5000u, 100u) == 0);
+        // AUTO: 60 Hz only after 1 s without frames or HID; the next frame leaves at once.
+        memset(&p, 0, sizeof p);
+        CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 300000u, 100u, 0u, 9000u, 100u) == 0);
+        CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 300100u, 100u, 1000u, 9000u, 100u) == 1);
+        sheng_disp_dfps_note_switch(&p, 300100u);
+        CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_AWAKE, 0, 0, 1, 300200u, 100u, 0u, 9000u, 100u) == 0);
+        // FORCE_60 ignores the rest.
+        CHECK(sheng_disp_dfps_decide(&p, SHENG_DISP_DFPS_FORCE_60, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 300300u, 100u, 0u, 0u, 900u) == 1);
+        // The scanout watchdog: 3 more latches over 50 ms within 3 s of a switch is a fault; later or fewer is not.
+        CHECK(sheng_disp_dfps_fault(10u, 13u, 2000u) == 1);
+        CHECK(sheng_disp_dfps_fault(10u, 12u, 2000u) == 0);
+        CHECK(sheng_disp_dfps_fault(10u, 20u, 3001u) == 0);
+        CHECK(sheng_disp_dfps_fault(0xfffffffeu, 1u, 100u) == 1);   // counter wrap
+    }
 }
 
 int main(void)
