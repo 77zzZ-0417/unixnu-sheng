@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Host tests of the Wi-Fi link across platform sleep (HANDOFF TODO-3.2): package/ShengWifiSleepLink.h with
-package/tests/wifi_sleep_link_host.c."""
+package/tests/wifi_sleep_link_host.c, then the wiring (WifiNet.cpp, WifiProbe.cpp, BootDiagExport.c)."""
 import subprocess
 import sys
 import tempfile
@@ -19,3 +19,39 @@ with tempfile.TemporaryDirectory() as tmp:
         raise SystemExit('FAIL: wifi sleep link host tests')
     print(result.stdout.strip())
 
+
+def fail(message):
+    raise SystemExit(f'FAIL: {message}')
+
+
+net = (PACKAGE / 'WifiNet.cpp').read_text()
+for marker in ('ShengWifiSleepLink.h', 'nw_wifi_m3_request', 'nw_wifi_m3_state', 'nw_wifi_teardown_pending', 'sheng_wifi_link_l2',
+               'sheng_wifi_sleep_reached', 'SHENG_WIFI_SLEEP_M3', 'SHENG_WIFI_SLEEP_L2'):
+    if marker not in net:
+        fail(f'WifiNet.cpp missing {marker!r}')
+# The wake undoes the steps in reverse: the link back up before M0 is asked for, the radio last.
+wake = net[net.index('extern "C" void sheng_wifi_sleep_radio'):]
+wake = wake[wake.index('gSleepRadioOff = false'):]
+if not wake.index('sheng_wifi_link_l2(0)') < wake.index('nw_wifi_m3_request(0)') < wake.index('nw_wifi_power(1)'):
+    fail('the wake must take the link out of L2, then out of M3, then turn the radio on')
+
+probe = (PACKAGE / 'WifiProbe.cpp').read_text()
+for marker in ('ShengWifiSleepLink.h', 'extern "C" int sheng_wifi_link_l2', 'sheng_pcie_cfg_save_list', 'sheng_pcie_pmcsr_word',
+               'SHENG_PCIE_ELBI_PME_TURNOFF', 'sheng_pcie_ltssm_l2', 'sheng_pcie_link_up', 'SHENG_PCIE_PERST_GPIO', 'gLinkParkRequest',
+               'gLinkParked'):
+    if marker not in probe:
+        fail(f'WifiProbe.cpp missing {marker!r}')
+# The worker must not touch the endpoint while the link is down: the park gate comes before nw_wifi_step in the loop.
+loop = probe[probe.index('for (uint64_t n = 0;; ++n) {'):]
+if not loop.index('gLinkParkRequest') < loop.index('nw_wifi_step()'):
+    fail('the wireless worker must check the park request before it steps the stack')
+
+export = (PACKAGE / 'BootDiagExport.c').read_text()
+handler = export[export.index('static int unixnu_wifi_sleep_off'):]
+handler = handler[:handler.index('SYSCTL_PROC')]
+if 'sheng_wifi_sleep_level_valid' not in handler and 'value > 3' not in handler:
+    fail('kern.unixnu_wifi_sleep_off must accept 0..3')
+for marker in ('[wifi sleep]', 'm3=', 'l2='):
+    if marker not in export:
+        fail(f'BootDiagExport.c missing {marker!r}')
+print('wifi sleep link wiring: PASS')

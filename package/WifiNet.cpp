@@ -42,6 +42,7 @@ extern "C" {
 #include "WifiScanPolicy.h"
 #include "WifiLink.h"
 #include "ShengPowerPolicy.h"
+#include "ShengWifiSleepLink.h"
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -982,11 +983,17 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
 // sees a lost link and joins again after the wake. The firmware stays loaded and the PCIe link up (ASPM L1): this measures what the
 // radio costs a sleep before MHI M3 and PCIe L2 are attempted. [0] turned off for a sleep, [1] turned back on, [2] sleeps with Wi-Fi
 // already off, [3] 1 while off for a sleep.
+// Level 2 then asks the wireless worker for MHI M3 (nw_wifi_m3_request: the firmware told the host suspends, no reload after), once
+// the radio change drained; level 3 also takes the PCIe link to L2 (WifiProbe.cpp sheng_wifi_link_l2). The wake undoes them in reverse
+// before the radio comes back (ShengWifiSleepLink.h).
 extern "C" {
 volatile uint32_t sheng_wifi_sleep_off_enabled;
 volatile uint32_t sheng_wifi_sleep_stats[4];
 }
+extern "C" int sheng_wifi_link_l2(int enter) __attribute__((weak_import));          // WifiProbe.cpp
+extern "C" void sheng_wifi_link_note_m3(int state) __attribute__((weak_import));     // WifiProbe.cpp
 static bool gSleepRadioOff;
+static int gSleepLink;   // ShengWifiLink*: where the link went for this sleep
 extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   if (sleeping) {
     if (!__atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE) || gSleepRadioOff) return;
@@ -999,11 +1006,28 @@ extern "C" void sheng_wifi_sleep_radio(int sleeping) {
     gSleepRadioOff = true;
     sheng_wifi_sleep_stats[0] = sheng_wifi_sleep_stats[0] + 1;
     sheng_wifi_sleep_stats[3] = 1;
+    const int level = static_cast<int>(__atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE));
+    gSleepLink = ShengWifiLinkOn;
+    if (level < SHENG_WIFI_SLEEP_M3) return;
+    for (unsigned ms = 0; ms < 2000 && nw_wifi_teardown_pending(); ms += 10) {sheng_wifi_wake(); IOSleep(10);}
+    nw_wifi_m3_request(1);
+    int state = NW_M3_BUSY;
+    for (unsigned ms = 0; ms < 8000 && (state = nw_wifi_m3_state()) == NW_M3_BUSY; ms += 10) {sheng_wifi_wake(); IOSleep(10);}
+    if (sheng_wifi_link_note_m3) sheng_wifi_link_note_m3(state);
+    // Still busy: the worker finishes the handshake on its own; the wake asks for M0 either way (a no-op when not in M3).
+    const int m3 = state == NW_M3_SUSPENDED || state == NW_M3_BUSY;
+    const int l2 = state == NW_M3_SUSPENDED && level >= SHENG_WIFI_SLEEP_L2 && sheng_wifi_link_l2 && sheng_wifi_link_l2(1) == 0;
+    gSleepLink = sheng_wifi_sleep_reached(level, m3, l2);
+    log(6, "wifi-net: link for sleep: %s (m3 %d)", gSleepLink == ShengWifiLinkL2 ? "L2" : gSleepLink == ShengWifiLinkM3 ? "M3" : "on", state);
     return;
   }
   if (!gSleepRadioOff) return;
   gSleepRadioOff = false;
   sheng_wifi_sleep_stats[3] = 0;
+  // A link that did not come back leaves the worker parked: nothing more is asked of it.
+  if (gSleepLink == ShengWifiLinkL2 && sheng_wifi_link_l2 && sheng_wifi_link_l2(0) != 0) {gSleepLink = ShengWifiLinkOn; return;}
+  if (gSleepLink != ShengWifiLinkOn) {nw_wifi_m3_request(0); sheng_wifi_wake();}
+  gSleepLink = ShengWifiLinkOn;
   if (!gPower) return;
   log(6, "wifi-net: radio on after sleep");
   nw_wifi_power(1);

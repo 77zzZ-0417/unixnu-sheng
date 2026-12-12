@@ -24,6 +24,7 @@
 #include "nw_abi.h"
 #include "WifiFirmware.h"
 #include "WcnPower.h"
+#include "ShengWifiSleepLink.h"
 #include "nw_control_endpoint.h"
 #include <IOKit/IOLocks.h>
 #include <sys/kern_control.h>
@@ -1154,6 +1155,126 @@ extern "C" int sheng_wifi_aspm_control(int set, int value) {
     IOLockUnlock(gAspmLock);
     return rc;
 }
+
+// The PCIe link across platform sleep (ShengWifiSleepLink.h level 3, after WifiNet.cpp put MHI in M3): the wireless worker parked first
+// (it must not touch the endpoint while the link is down; it waits at the top of its loop), the configuration dwords saved, D3hot,
+// PME_Turn_Off and the wait for L2, the LTSSM off and PERST# low; after the wake PERST# high (low at least 100 ms in all), the LTSSM on,
+// the link up, the dwords written back, D0, and the worker runs again. A link that does not come back leaves the worker parked: Wi-Fi
+// is then gone until the next boot, but nothing touches a dead link. State on the heap (the kernel's __DATA is short of room).
+// stats: [0] M3 entered, [1] last M3 answer (nw_wifi_m3_state), [2] L2 entered, [3] L2 not seen after PME_Turn_Off (went on anyway),
+// [4] links back, [5] links that did not come back, [6] worker park timeouts, [7] last LTSSM state after PME_Turn_Off.
+volatile uint32_t gLinkParkRequest, gLinkParked;
+namespace {
+struct LinkSleep {
+    Window parf, perst;
+    uint16_t offsets[SHENG_PCIE_CFG_SAVE_MAX];
+    uint32_t saved[SHENG_PCIE_CFG_SAVE_MAX];
+    unsigned count;
+    uint8_t pmCap;
+    bool down;
+    uint64_t perstAt;
+    uint32_t stats[8];
+};
+LinkSleep *gLinkSleep;
+LinkSleep *linkSleep() {
+    if (!gLinkSleep) gLinkSleep = static_cast<LinkSleep *>(IOMallocZero(sizeof(LinkSleep)));
+    return gLinkSleep;
+}
+// PERST# as at bring-up (setPin(tlmm, kPerst, 1u | 1u << 9, level)), on its own TLMM page: config then level.
+void perst(LinkSleep &s, int level) {
+    s.perst.va[1] = level ? 2u : 0u;
+    s.perst.va[0] = 1u | 1u << 9;
+    s.perst.va[1] = level ? 2u : 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+void unpark() {
+    __atomic_store_n(&gLinkParkRequest, 0u, __ATOMIC_RELEASE);
+    sheng_wifi_wake();
+}
+}  // namespace
+
+extern "C" void sheng_wifi_link_note_m3(int state) {
+    LinkSleep *s = linkSleep();
+    if (!s) return;
+    if (state == NW_M3_SUSPENDED) s->stats[0] = s->stats[0] + 1;
+    s->stats[1] = static_cast<uint32_t>(state);
+}
+
+extern "C" int sheng_wifi_link_stats(uint32_t out[8]) {
+    if (!gLinkSleep) return 0;
+    for (unsigned i = 0; i < 8; ++i) out[i] = gLinkSleep->stats[i];
+    return 1;
+}
+
+// 0 done (or nothing to do), negative: the step failed and the link is as it was (enter), or still down (leave).
+extern "C" int sheng_wifi_link_l2(int enter) {
+    if (!gCfg || !gDbi || !gPcieCap || !gMsiCap) return -1;
+    LinkSleep *ls = linkSleep();
+    if (!ls) return -12;
+    LinkSleep &s = *ls;
+    if (!s.parf.va && !mapWindow(s.parf, kParf, 0x1000)) return -2;
+    if (!s.perst.va && !mapWindow(s.perst, kTlmm + uint64_t(SHENG_PCIE_PERST_GPIO) * 0x1000, 0x1000)) return -2;
+    if (enter) {
+        if (s.down) return 0;
+        __atomic_store_n(&gLinkParkRequest, 1u, __ATOMIC_RELEASE);
+        sheng_wifi_wake();
+        for (unsigned ms = 0; ms < 1500 && !__atomic_load_n(&gLinkParked, __ATOMIC_ACQUIRE); ms += 5) IOSleep(5);
+        if (!__atomic_load_n(&gLinkParked, __ATOMIC_ACQUIRE)) {s.stats[6] = s.stats[6] + 1; unpark(); return -3;}
+        uint32_t cfg[64];
+        for (unsigned i = 0; i < 64; ++i) cfg[i] = gCfg[i];
+        s.pmCap = sheng_pcie_find_cap(cfg, 0x01);
+        s.count = sheng_pcie_cfg_save_list((uint8_t)gPcieCap, (uint8_t)gMsiCap, (cfg[gMsiCap / 4] >> 23) & 1, s.offsets,
+                                           SHENG_PCIE_CFG_SAVE_MAX);
+        if (!s.pmCap || !s.count) {unpark(); return -4;}
+        for (unsigned i = 0; i < s.count; ++i) s.saved[i] = gCfg[s.offsets[i] / 4];
+        gCfg[(s.pmCap + 4) / 4] = sheng_pcie_pmcsr_word(gCfg[(s.pmCap + 4) / 4], 1);
+        __asm__ volatile("dsb sy" ::: "memory");
+        IOSleep(10);   // PCI_PM_D3HOT_WAIT
+        gDbi[SHENG_PCIE_ELBI_SYS_CTRL / 4] = gDbi[SHENG_PCIE_ELBI_SYS_CTRL / 4] | SHENG_PCIE_ELBI_PME_TURNOFF;
+        __asm__ volatile("dsb sy" ::: "memory");
+        bool l2 = false;
+        for (unsigned ms = 0; ms <= SHENG_PCIE_L2_WAIT_MS && !l2; ++ms) {
+            l2 = sheng_pcie_ltssm_l2(gDbi[kPortDebug0 / 4]);
+            if (!l2) IODelay(1000);
+        }
+        s.stats[7] = gDbi[kPortDebug0 / 4] & 0x3fu;
+        if (!l2) s.stats[3] = s.stats[3] + 1;   // PCIe r7.0 5.3.3.2.1: go on even without PME_TO_Ack
+        s.parf.va[kParfLtssm / 4] = s.parf.va[kParfLtssm / 4] & ~SHENG_PCIE_PARF_LTSSM_EN;
+        perst(s, 0);
+        s.perstAt = pNow();
+        s.down = true;
+        s.stats[2] = s.stats[2] + 1;
+        native_wifi_logf(6, "wifi: PCIe link to L2 (ltssm %02x%s), PERST# low", s.stats[7], l2 ? "" : ", no L2 seen");
+        return 0;
+    }
+    if (!s.down) return 0;
+    const uint64_t lowFor = pNow() - s.perstAt;
+    if (lowFor < 100) IOSleep(static_cast<unsigned>(100 - lowFor));   // qcom_ep_reset_deassert: low at least 100 ms
+    gDbi[SHENG_PCIE_ELBI_SYS_CTRL / 4] = gDbi[SHENG_PCIE_ELBI_SYS_CTRL / 4] & ~SHENG_PCIE_ELBI_PME_TURNOFF;
+    perst(s, 1);
+    IODelay(1000);
+    s.parf.va[kParfLtssm / 4] = s.parf.va[kParfLtssm / 4] | SHENG_PCIE_PARF_LTSSM_EN;
+    bool up = false;
+    for (unsigned ms = 0; ms < 1000 && !up; ++ms) {
+        up = sheng_pcie_link_up(gDbi[kPortDebug0 / 4], gDbi[kPortDebug1 / 4]);
+        if (!up) IOSleep(1);
+    }
+    // The endpoint answers configuration requests once its core is out of reset (a CRS until then).
+    for (unsigned ms = 0; up && ms < 100 && gCfg[0] != 0x110717cbu; ++ms) IOSleep(1);
+    if (!up || gCfg[0] != 0x110717cbu) {
+        s.stats[5] = s.stats[5] + 1;
+        native_wifi_logf(3, "wifi: PCIe link did not come back from L2 (ltssm %02x); Wi-Fi stays off", gDbi[kPortDebug0 / 4] & 0x3fu);
+        return -5;
+    }
+    for (unsigned i = 0; i < s.count; ++i) gCfg[s.offsets[i] / 4] = s.saved[i];
+    gCfg[(s.pmCap + 4) / 4] = sheng_pcie_pmcsr_word(gCfg[(s.pmCap + 4) / 4], 0);
+    __asm__ volatile("dsb sy" ::: "memory");
+    s.down = false;
+    s.stats[4] = s.stats[4] + 1;
+    native_wifi_logf(6, "wifi: PCIe link back from L2");
+    unpark();
+    return 0;
+}
 namespace {
 
 struct ControlClient {uint64_t session; uint32_t unit;};
@@ -1312,6 +1433,14 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     uint64_t activeNs = 0, longestStep = 0, rounds = 0, yields = 0, reportedCpu = thread_get_runtime_self();
     uint32_t reportedFrames = 0, reportedMsis = 0;
     for (uint64_t n = 0;; ++n) {
+        // Parked while the link goes down or is down (sheng_wifi_link_l2): no step may touch the endpoint then.
+        if (__atomic_load_n(&gLinkParkRequest, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gLinkParked, 1u, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&gLinkParkRequest, __ATOMIC_ACQUIRE)) IOSleep(5);
+            __atomic_store_n(&gLinkParked, 0u, __ATOMIC_RELEASE);
+            sliceStarted = pNowNs();
+            continue;
+        }
         const uint64_t began = pNowNs();
         const int busy = nw_wifi_step();
         const uint64_t stepNs = pNowNs() - began;

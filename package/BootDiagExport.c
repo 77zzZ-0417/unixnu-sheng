@@ -688,6 +688,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_readv, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
 
 extern volatile uint32_t sheng_wifi_sleep_off_enabled __attribute__((weak_import));
 extern volatile uint32_t sheng_wifi_sleep_stats[4] __attribute__((weak_import));
+extern int sheng_wifi_link_stats(uint32_t out[8]) __attribute__((weak_import));
 static int unixnu_wifi_sleep_off SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   if (!&sheng_wifi_sleep_off_enabled) return ENOTSUP;
@@ -696,11 +697,12 @@ static int unixnu_wifi_sleep_off SYSCTL_HANDLER_ARGS {
   int value = (int)__atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
   const int error = sysctl_handle_int(oidp, &value, 0, req);
   if (error || !req->newptr) return error;
-  if (value < 0 || value > 1) return EINVAL;
+  if (value < 0 || value > 3) return EINVAL;   /* ShengWifiSleepLink.h: 1 radio, 2 also MHI M3, 3 also PCIe L2 */
   __atomic_store_n(&sheng_wifi_sleep_off_enabled, (uint32_t)value, __ATOMIC_RELEASE);
   return 0;
 }
-static const char d_wifi_sleep_off[] BDE_DC = "Turn the Wi-Fi radio off across platform sleep (0=keep, 1=off and back on at wake)";
+static const char d_wifi_sleep_off[] BDE_DC =
+    "Wi-Fi across platform sleep (0=keep, 1=radio off, 2=also MHI M3, 3=also PCIe L2 with PERST#)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_sleep_off, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_wifi_sleep_off, "I", d_wifi_sleep_off);
 
@@ -1451,6 +1453,12 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     static const char f_wsl[] BL_DC_STR = "[wifi sleep] en=%u off=%u on=%u already_off=%u now_off=%u\n";
     DD_PUT(f_wsl, sheng_wifi_sleep_off_enabled, sheng_wifi_sleep_stats[0], sheng_wifi_sleep_stats[1], sheng_wifi_sleep_stats[2],
            sheng_wifi_sleep_stats[3]);
+  }
+  uint32_t wl[8];
+  if (&sheng_wifi_link_stats && sheng_wifi_link_stats(wl)) {
+    static const char f_wl[] BL_DC_STR =
+      "[wifi sleep link] m3=%u m3_last=%d l2=%u l2_unseen=%u back=%u lost=%u park_to=%u ltssm=0x%x\n";
+    DD_PUT(f_wl, wl[0], (int32_t)wl[1], wl[2], wl[3], wl[4], wl[5], wl[6], wl[7]);
   }
   if (&native_gpu_acd && native_gpu_acd[0] != 0) {
     static const char f_acd[] BL_DC_STR = "[gpu acd] en=%d aoss=%d tries=%d ok=%d\n";
