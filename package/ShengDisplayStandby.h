@@ -343,7 +343,8 @@ enum sheng_disp_dfps_mode {
     SHENG_DISP_DFPS_OFF      = 0u,
     SHENG_DISP_DFPS_AUTO     = 1u,
     SHENG_DISP_DFPS_FORCE_60 = 2u,
-    SHENG_DISP_DFPS_MAX      = 2u,
+    SHENG_DISP_DFPS_DESKTOP  = 3u,   // AUTO, plus 60 Hz during light continuous desktop compositing (sheng_disp_dfps_want_low_ex)
+    SHENG_DISP_DFPS_MAX      = 3u,
 };
 
 #define SHENG_DISP_DFPS_IDLE_MS 1000u
@@ -382,6 +383,29 @@ static inline int sheng_disp_dfps_want_low(
     if (dfps_mode == SHENG_DISP_DFPS_FORCE_60) return 1;
     if (active_gpu_render) return 0;
     return idle_ms >= SHENG_DISP_DFPS_IDLE_MS ? 1 : 0;
+}
+
+// DESKTOP mode: AUTO's idle rule, plus 60 Hz while frames keep coming as long as the CPU governor's sticky desktop-compositing state
+// holds (CpuFreqSnapshot.h sheng_desktop_compose_step: no game, no HID boost, light CPU and GPU averages) and no HID input came for
+// SHENG_DISP_DFPS_HID_HOLD_MS. The compositor paces itself on the hardware VBlank, so a passive animation (a spinner, scrolling credits)
+// is composited 60 times a second instead of 120. Any HID input or a game ends it at once. Other modes ignore the extra inputs.
+#define SHENG_DISP_DFPS_HID_HOLD_MS 500u
+static inline int sheng_disp_dfps_want_low_ex(
+    uint32_t dfps_mode,
+    uint32_t standby_state,
+    int want_off,
+    int in_system_sleep,
+    int active_gpu_render,
+    uint64_t idle_ms,
+    int desktop_active,
+    uint64_t hid_idle_ms)
+{
+    if (dfps_mode != SHENG_DISP_DFPS_DESKTOP) {
+        return sheng_disp_dfps_want_low(dfps_mode, standby_state, want_off, in_system_sleep, active_gpu_render, idle_ms);
+    }
+    if (standby_state != SHENG_DISP_STATE_AWAKE || want_off || in_system_sleep || active_gpu_render) return 0;
+    if (idle_ms >= SHENG_DISP_DFPS_IDLE_MS) return 1;
+    return (desktop_active && hid_idle_ms >= SHENG_DISP_DFPS_HID_HOLD_MS) ? 1 : 0;
 }
 
 // ---- Read-only hardware audit + Stage 1C/1D runtime telemetry snapshot ----

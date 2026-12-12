@@ -24,6 +24,7 @@ int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx, 
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
 bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
+extern volatile uint32_t sheng_desktop_compose_active __attribute__((weak_import));   // CpuFreqProbe.cpp, DFPS desktop mode
 void sheng_battery_charge_limit_refresh(void) __attribute__((weak_import));
 }
 
@@ -76,6 +77,7 @@ struct StandbyState {
     bool dfpsActive;
     volatile uint32_t dfpsHwActive;
     volatile uint64_t lastActivityAbs;
+    volatile uint64_t lastHidAbs;      // HID input only (DFPS desktop mode); lastActivityAbs also moves on every flip
     uint32_t lastHidCount;
 
     // T3-1 Hardware DPU VBlank IRQ (GIC_SPI 83 -> MDSS -> MDP INTF_1 VSYNC bit 27)
@@ -724,22 +726,30 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                 const uint32_t hidNow = currentHidActivity();
                 if (hidNow != st->lastHidCount) {
                     st->lastHidCount = hidNow;
-                    __atomic_store_n(&st->lastActivityAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+                    const uint64_t nowAbs = mach_absolute_time();
+                    __atomic_store_n(&st->lastActivityAbs, nowAbs, __ATOMIC_RELEASE);
+                    __atomic_store_n(&st->lastHidAbs, nowAbs, __ATOMIC_RELEASE);
                 }
                 const uint64_t lastAct = __atomic_load_n(&st->lastActivityAbs, __ATOMIC_ACQUIRE);
                 const uint64_t idleMs = lastAct ? (elapsedUs(lastAct) / 1000ull) : 0ull;
+                const uint64_t lastHid = __atomic_load_n(&st->lastHidAbs, __ATOMIC_ACQUIRE);
+                const uint64_t hidIdleMs = lastHid ? (elapsedUs(lastHid) / 1000ull) : 0ull;
+                const int desktopActive = (&sheng_desktop_compose_active &&
+                                           __atomic_load_n(&sheng_desktop_compose_active, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
                 const int gpuAct = (&sheng_sched_has_active_gpu_render && sheng_sched_has_active_gpu_render()) ? 1 : 0;
-                const bool wantLow = sheng_disp_dfps_want_low(
-                    st->dfpsMode, st->state, st->wantOff ? 1 : 0, st->inSystemSleep ? 1 : 0, gpuAct, idleMs) != 0;
+                const bool wantLow = sheng_disp_dfps_want_low_ex(
+                    st->dfpsMode, st->state, st->wantOff ? 1 : 0, st->inSystemSleep ? 1 : 0, gpuAct, idleMs,
+                    desktopActive, hidIdleMs) != 0;
                 if (wantLow != st->dfpsActive) {
                     applyDfpsHw(st, wantLow);
                     sampleAuditLocked(st);
                     st->cachedRow = st->audit;
                 }
             }
-            if (st->state == SHENG_DISP_STATE_AWAKE && st->dfpsMode == SHENG_DISP_DFPS_AUTO) {
+            if (st->state == SHENG_DISP_STATE_AWAKE &&
+                (st->dfpsMode == SHENG_DISP_DFPS_AUTO || st->dfpsMode == SHENG_DISP_DFPS_DESKTOP)) {
                 uint64_t pollAbs = 0;
-                nanoseconds_to_absolutetime(200ull * NSEC_PER_MSEC, &pollAbs);
+                nanoseconds_to_absolutetime((st->dfpsMode == SHENG_DISP_DFPS_DESKTOP ? 100ull : 200ull) * NSEC_PER_MSEC, &pollAbs);
                 assert_wait_deadline(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT, mach_absolute_time() + pollAbs);
             } else {
                 assert_wait(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT);
@@ -841,6 +851,7 @@ extern "C" void sheng_display_standby_probe(void) {
     st->dfpsMode = dfpsMode;
     st->state = SHENG_DISP_STATE_AWAKE;
     st->lastActivityAbs = mach_absolute_time();
+    st->lastHidAbs = st->lastActivityAbs;
     st->lastHidCount = currentHidActivity();
     st->lock = IOLockAlloc();
     if (!st->lock) {
@@ -1019,8 +1030,20 @@ extern "C" void sheng_disp_dfps_note_activity(void) {
     if (!st) return;
     __atomic_store_n(&st->lastActivityAbs, mach_absolute_time(), __ATOMIC_RELEASE);
     if (__builtin_expect(__atomic_load_n(&st->dfpsHwActive, __ATOMIC_ACQUIRE) != 0u, 0)) {
+        // DESKTOP mode keeps 60 Hz through flips while the desktop state holds: no wakeup per frame (the worker hears of the state
+        // ending from sheng_disp_dfps_desktop_changed).
+        if (__atomic_load_n(&st->dfpsMode, __ATOMIC_RELAXED) == SHENG_DISP_DFPS_DESKTOP && &sheng_desktop_compose_active &&
+            __atomic_load_n(&sheng_desktop_compose_active, __ATOMIC_ACQUIRE) != 0u) return;
         thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     }
+}
+
+// The CPU governor's sticky desktop-compositing state changed (CpuFreqProbe.cpp): in DESKTOP mode the worker looks again at once, so HID
+// input or a game, which end the state within a governor window, bring 120 Hz back without waiting for the 100 ms poll.
+extern "C" void sheng_disp_dfps_desktop_changed(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || __atomic_load_n(&st->dfpsMode, __ATOMIC_RELAXED) != SHENG_DISP_DFPS_DESKTOP) return;
+    thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
 }
 
 extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {

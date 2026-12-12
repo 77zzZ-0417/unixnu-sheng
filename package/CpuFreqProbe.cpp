@@ -63,6 +63,10 @@ volatile uint32_t native_cpufreq_boosts;
 volatile uint32_t native_cpufreq_frame[2];
 // Wave B2: governor windows classified as desktop compositing (bright_save=2).
 volatile uint32_t native_cpufreq_desktop_compose;
+// The sticky desktop-compositing state (CpuFreqSnapshot.h sheng_desktop_compose_step), whatever bright_save says: GPU DCVS
+// (bright_save=2) and DFPS desktop mode (disp-dfps=3) follow it. [1] counts its transitions.
+volatile uint32_t sheng_desktop_compose_active;
+volatile uint32_t native_desktop_transitions;
 // Mode 4, per domain: busy windows (busiest CPU >= 50 %), throttled ones among them, lowest domain state (MHz) in a throttled one
 volatile uint32_t native_cpufreq_throttle[9];
 // Mode 4, per domain over the last 10 s: windows whose busiest CPU was at least 90 % busy, those of them voted below the highest level,
@@ -88,6 +92,10 @@ extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
+// GPU work in MHz at 100% busy over the DCVS span (GpuPowerProbe.cpp): clock independent, for the sticky desktop state.
+extern volatile uint32_t sheng_gpu_work_mhz __attribute__((weak_import));
+// Wakes the display-standby worker when the desktop state changes (ShengDisplayStandby.cpp, DFPS desktop mode).
+void sheng_disp_dfps_desktop_changed(void) __attribute__((weak_import));
 extern void sheng_wifi_awdl_panel_power(int on) __attribute__((weak_import));
 extern int sheng_edge_prime_cpu __attribute__((weak_import));
 bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
@@ -936,6 +944,8 @@ void governorThread(void *, wait_result_t) {
     uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0;
     sheng_gold_shed_state goldShedSt = {};
     sheng_render_workload_state renderWorkloadSt = {};
+    sheng_desktop_compose_state desktopSt = {};
+    int desktopPublished = 0;
     sheng_game_knee_state gameKneeSt = {};
     sheng_mem_bcm_cap_state memBcmCapSt = {};
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
@@ -1150,8 +1160,16 @@ void governorThread(void *, wait_result_t) {
             effPressure, ns, gpuBusyPm, d1SumBusy);
         const uint8_t effPolicyThermPct = gThermalLegacy ? policy.thermal_pct : 100u;
         const uint32_t brightSave = __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE);
-        const int desktopCompose = panelOff ? 0 : sheng_cpufreq_desktop_compose(
-            brightSave, framing ? 1 : 0, renderFraming ? 1 : 0, boost ? 1 : 0, gpuBusyPm, maxBusyPm);
+        const uint32_t gpuWorkMhz = (&sheng_gpu_work_mhz != nullptr) ? __atomic_load_n(&sheng_gpu_work_mhz, __ATOMIC_RELAXED) : 0u;
+        const int desktopState = sheng_desktop_compose_step(&desktopSt, framing ? 1 : 0, renderFraming ? 1 : 0, boost ? 1 : 0,
+                                                            panelOff ? 1 : 0, maxBusyPm, gpuWorkMhz);
+        if (desktopState != desktopPublished) {
+            desktopPublished = desktopState;
+            __atomic_store_n(&sheng_desktop_compose_active, desktopState ? 1u : 0u, __ATOMIC_RELEASE);
+            native_desktop_transitions = native_desktop_transitions + 1;
+            if (&sheng_disp_dfps_desktop_changed) sheng_disp_dfps_desktop_changed();
+        }
+        const int desktopCompose = (brightSave >= 2u && desktopState) ? 1 : 0;
         if (desktopCompose) native_cpufreq_desktop_compose = native_cpufreq_desktop_compose + 1;
         brightQuiet = sheng_cpufreq_bright_quiet_step(
             &brightQuietNs, &brightBurstCount, ns, brightSave, panelOff ? 1u : 0u, powerMode,
@@ -1502,7 +1520,7 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
     const uint32_t goldShed = (recMask == SHENG_CPU_MASK_SHED_A710_2) ? 2u :
         ((recMask == SHENG_CPU_MASK_SHED_A710_1) ? 1u : 0u);
     static const char kFmtVer[] CF_RO_CONST =
-        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u power_mode=%u panel_off=%u thermal_level=%u gold_shed=%u rec_mask=0x%x panel_park=%u bright_save=%u desk=%u\n";
+        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u power_mode=%u panel_off=%u thermal_level=%u gold_shed=%u rec_mask=0x%x panel_park=%u bright_save=%u desk=%u desk_state=%u desk_flips=%u\n";
     static const char kFmtDom[] CF_RO_CONST =
         "d%u cpus=%s cores=%s mapped=%u enabled=%u ready=%u state_khz=%u vote_khz=%u vote_valid=%u busy_pm=%u lut_min_khz=%u lut_max_khz=%u min_khz=%u max_khz=%u boost_khz=%u boost_active=%u\n";
     static const char kFmtL3[] CF_RO_CONST =
@@ -1517,7 +1535,8 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
         s.sequence != 0, (unsigned long long)s.sequence, (unsigned long long)s.sampleNs,
         (unsigned long long)ageNs, (unsigned long long)s.intervalNs, s.mode, s.busyValid, s.flags & 1, (s.flags >> 1) & 1, gBoostEnabled ? 1u : 0u,
         s.powerMode, s.panelOff, s.thermalLevel, goldShed, recMask, __atomic_load_n(&gPanelOffParkMode, __ATOMIC_ACQUIRE), __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE),
-        native_cpufreq_desktop_compose);
+        native_cpufreq_desktop_compose, __atomic_load_n(&sheng_desktop_compose_active, __ATOMIC_ACQUIRE),
+        native_desktop_transitions);
     const char *const cpus[] = {kCpus0, kCpus1, kCpus2}, *const cores[] = {kCore0, kCore1, kCore2};
     for (unsigned d = 0; d < 3 && n < capacity; ++d) {
         const DomainSnapshot &v = s.domain[d];

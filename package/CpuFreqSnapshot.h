@@ -196,6 +196,58 @@ static inline int sheng_cpufreq_desktop_compose(
             gpu_busy_pm < 400u && max_busy_pm < 700u) ? 1 : 0;
 }
 
+/* Wave B2 v2 sticky desktop-compositing state. The per-window classifier above flickers under a busy compositor (a WindowServer thread at
+ * ~70% has many windows over 700 pm), and since raising is immediate and lowering waits for a hold, L3, DDR and the GPU never came down.
+ * The state follows smoothed loads instead: the busiest CPU (per mille) and the GPU's work in MHz at 100% busy (clock independent, so a
+ * lower GPU clock chosen because of this state does not push it out). Enter after 4 consecutive windows with CPU < 800 and GPU < 300;
+ * leave when either average reaches 900 / 380. HID boost, a sustained render workload, no compositing and panel off leave at once.
+ * Averages are exponential with a 1/8 weight per window, kept x16. */
+struct sheng_desktop_compose_state {
+    uint32_t cpu_x16;
+    uint32_t gpu_x16;
+    uint8_t enter;
+    uint8_t active;
+};
+#define SHENG_DESKTOP_CPU_ENTER_PM 800u
+#define SHENG_DESKTOP_CPU_EXIT_PM 900u
+#define SHENG_DESKTOP_GPU_ENTER_MHZ 300u
+#define SHENG_DESKTOP_GPU_EXIT_MHZ 380u
+#define SHENG_DESKTOP_ENTER_WINDOWS 4u
+static inline int sheng_desktop_compose_step(
+    struct sheng_desktop_compose_state *st,
+    int framing,
+    int render_framing,
+    int boost,
+    int panel_off,
+    uint32_t max_busy_pm,
+    uint32_t gpu_work_mhz)
+{
+    if (!st) return 0;
+    const uint32_t cpu = max_busy_pm > 1000u ? 1000u : max_busy_pm;
+    const uint32_t gpu = gpu_work_mhz > 4000u ? 4000u : gpu_work_mhz;
+    st->cpu_x16 = st->cpu_x16 - st->cpu_x16 / 8u + cpu * 2u;
+    st->gpu_x16 = st->gpu_x16 - st->gpu_x16 / 8u + gpu * 2u;
+    const uint32_t cpu_avg = st->cpu_x16 / 16u, gpu_avg = st->gpu_x16 / 16u;
+    if (!framing || render_framing || boost || panel_off) {
+        st->active = 0u;
+        st->enter = 0u;
+        return 0;
+    }
+    if (st->active) {
+        if (cpu_avg >= SHENG_DESKTOP_CPU_EXIT_PM || gpu_avg >= SHENG_DESKTOP_GPU_EXIT_MHZ) {
+            st->active = 0u;
+            st->enter = 0u;
+        }
+        return st->active;
+    }
+    if (cpu_avg < SHENG_DESKTOP_CPU_ENTER_PM && gpu_avg < SHENG_DESKTOP_GPU_ENTER_MHZ) {
+        if (++st->enter >= SHENG_DESKTOP_ENTER_WINDOWS) st->active = 1u;
+    } else {
+        st->enter = 0u;
+    }
+    return st->active;
+}
+
 /* Wave B2 DDR vote: desktop compositing takes the B1 desktop debounce path with a tier-1 floor
  * (34.4 GB/s, several times what 3K at 120 Hz compositing reads and writes) and the 240 ms
  * desktop release hold; two consecutive heavy CPU windows still reach tier 2. A GPU that is

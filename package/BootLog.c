@@ -473,7 +473,7 @@ extern volatile uint64_t native_adreno_long_jobs[8][8] __attribute__((weak_impor
 extern volatile uint64_t native_adreno_slow_jobs[16][8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_stall_kick[26] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_pool_views[5] __attribute__((weak_import));
-extern volatile uint32_t native_gpu_dcvs_reasons[9] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_dcvs_reasons[10] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs_windows[8] __attribute__((weak_import));
 extern volatile uint32_t native_cpufreq_ramp[9] __attribute__((weak_import));
 extern volatile uint32_t native_touch_doze[4] __attribute__((weak_import));

@@ -2241,11 +2241,11 @@ extern "C" {
 volatile uint32_t native_gpu_dcvs[15];
 // Every level change, the newest 256: [0] time (us since boot), [1] from << 56 | to << 48 | reason << 40 | span busy % << 32 | the MHz the span
 // would have needed (32 bits). Reasons: 1 busy over 85 % or 50 ms without a break, 2 more frequency needed, 3 one step down, 4 idle for 80 ms,
-// 5 touch boost, 6 wake boost, 7 raised to the floor, 8 the vote failed.
+// 5 touch boost, 6 wake boost, 7 raised to the floor, 8 the vote failed, 9 sized from the work in the desktop-compositing state.
 volatile uint64_t native_gpu_dcvs_log[256][2];
 volatile uint32_t native_gpu_dcvs_log_count;
 // Level changes since boot by the reason above ([1..8], [0] unused): which rule moves the level.
-volatile uint32_t native_gpu_dcvs_reasons[9];
+volatile uint32_t native_gpu_dcvs_reasons[10];
 // The windows of the last 10 s: [0] how many, [1] with busy time, [2] of those under 1 % busy, [3] without busy time but with ring
 // words pending, [4] the longest busy time in one window (us), [5] the MHz it ran at; [6] rests since boot (80 ms without work),
 // [7] the span in windows. macOS runs 55 to 61 never counted a wake boost, also not after 10 s without a submission (run61, 181 to
@@ -2256,6 +2256,10 @@ volatile uint32_t native_gpu_dcvs_windows[8];
 volatile uint32_t native_gpu_dcvs_extra[5];
 // Live 3-window (~48 ms) GPU busy share in per mille (0..1000) for CpuFreqProbe workload classification.
 volatile uint32_t sheng_gpu_busy_pm;
+// The same span's work in MHz at 100% busy (clock independent), for CpuFreqProbe's sticky desktop-compositing state.
+volatile uint32_t sheng_gpu_work_mhz;
+// That state (CpuFreqProbe.cpp); with bright_save=2 DCVS sizes the clock from the work while it holds (GpuDcvsPolicy.h, reason 9).
+extern volatile uint32_t sheng_desktop_compose_active __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
@@ -2512,6 +2516,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t sumBusy = 0, sumNs = 0, sumWork = 0;
         for (unsigned i = 0; i < span; ++i) {sumBusy += spanBusy[i]; sumNs += spanNs[i]; sumWork += spanWork[i];}
         __atomic_store_n(&sheng_gpu_busy_pm, sumNs ? (uint32_t)(sumBusy * 1000ull / sumNs) : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&sheng_gpu_work_mhz, sumNs ? (uint32_t)(sumWork / sumNs) : 0u, __ATOMIC_RELAXED);
         // The MHz that would have kept the span 50 % busy, and the highest such value of the last `keep` windows.
         const uint64_t need = sumWork * 2 / sumNs;
         kept[keptAt] = need;
@@ -2557,10 +2562,13 @@ void gpuDcvsThread(void *, wait_result_t) {
         int32_t gpuMc = SHENG_GPU_THERMAL_NONE;
         if (&native_thermal_info && native_thermal_info[0] == 2 && &native_thermal_now)
             gpuMc = native_thermal_now[SHENG_GPU_THERMAL_GROUP_GPU];
+        const uint32_t brightSaveLevel = (&sheng_bright_save != nullptr) ? __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE) : 0u;
+        const bool desktopSizing = brightSaveLevel >= 2u && !panelOff && !activeGpuRender &&
+            (&sheng_desktop_compose_active != nullptr) && __atomic_load_n(&sheng_desktop_compose_active, __ATOMIC_ACQUIRE) != 0u;
         const ShengGpuDcvsInput dcvsIn = {
             cur, hold, spanActive, active, busyActive,
             sumBusy, sumNs, need, peak, runNs, quietNs, dispAgeNs,
-            t < touchEnd, t < wakeEnd, gpuMc
+            t < touchEnd, t < wakeEnd, gpuMc, desktopSizing
         };
         const ShengGpuDcvsDecision dec = sheng_gpu_dcvs_decide(&cfg, &dcvsIn, &dcvsState);
         if (dec.display_boosted) __atomic_fetch_add(&native_gpu_dcvs_extra[2], 1u, __ATOMIC_RELAXED);

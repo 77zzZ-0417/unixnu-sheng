@@ -225,6 +225,45 @@ void testBrightSaveDesktopFloor() {
     sheng_gpu_dcvs_apply_bright_save(&offCfg, SHENG_GPU_PM_AUTO, false, false, false);
     CHECK(offCfg.floor == 3);
 }
+
+void testDesktopComposeSizing() {
+    // Wave B2 v2: while the sticky desktop-compositing state holds, a display-bound wait or a busy span sizes the clock from the work
+    // (about 70% busy) instead of jumping to L8; a long uninterrupted run, touch, and the desktop state off keep the old behaviour.
+    const auto cfg = sheng_gpu_dcvs_make_config(1, 6, 400, true, 95, 5);
+    ShengGpuDcvsState st = {};
+    // The Music spinner: 35% busy at L8 (680 MHz) = 238 MHz of work, need (50%-busy MHz) = 476, display-bound.
+    auto in = baseInput(8);
+    in.sum_busy = 5600000ull; in.sum_ns = 16000000ull; in.need_mhz = 476ull; in.peak_mhz = 476ull; in.disp_age_ns = 1000000ull;
+    auto d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == SHENG_GPU_TOP);                       // without the desktop state: display-bound boost to the top
+    in.desktop = true;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 3 && d.reason == 9 && !d.display_boosted);   // 238 / 0.7 = 340 MHz -> L3 (348)
+    // Busy at the sized clock (68% at L3) holds there instead of jumping to the top.
+    in.cur = 3; in.sum_busy = 10900000ull; in.need_mhz = 476ull; in.peak_mhz = 476ull;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 3);
+    // More work raises the size: 500 MHz of work -> 714 -> top.
+    in.need_mhz = 1000ull; in.peak_mhz = 1000ull; in.sum_busy = 16000000ull;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == SHENG_GPU_TOP);
+    // A 50 ms uninterrupted run still goes to the top; so does touch.
+    in.need_mhz = 200ull; in.peak_mhz = 200ull; in.sum_busy = 15500000ull; in.run_ns = 60000000ull;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == SHENG_GPU_TOP && d.reason == 1);
+    in.run_ns = 0; in.touch_active = true;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == SHENG_GPU_TOP && d.reason == 5);
+    // Never below the floor; light desktop work rests at the floor.
+    in.touch_active = false; in.cur = 3; in.need_mhz = 40ull; in.peak_mhz = 40ull; in.sum_busy = 800000ull;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want >= cfg.floor && d.want <= 3);
+    // The thermal envelope still caps the sized level.
+    ShengGpuDcvsState hot = {};
+    in.cur = 6; in.need_mhz = 900ull; in.peak_mhz = 900ull; in.sum_busy = 9000000ull; in.gpu_mc = 96000;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &hot);
+    CHECK(d.want == cfg.floor && hot.cooling);
+}
 } // namespace
 
 int main() {
@@ -234,6 +273,7 @@ int main() {
     testActiveFloorAndAntiSawtoothHysteresis();
     testThermalHeadroomAndCoolingHysteresis();
     testBrightSaveDesktopFloor();
+    testDesktopComposeSizing();
     if (gFails) {
         std::fprintf(stderr, "gpu_dcvs_policy_host: %d failures\n", gFails);
         return 1;

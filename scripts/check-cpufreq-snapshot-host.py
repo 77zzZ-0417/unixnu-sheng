@@ -155,7 +155,7 @@ with tempfile.TemporaryDirectory(prefix='cpufreq-snapshot-host-') as temp:
                  'power-policy-lpm', 'panel-off-policy', 'thermal-derating', 'sleep-quiesce',
                  'ack-thermal-policy', 'e-headroom-policy', 'gold-shed-policy', 'desktop-framing-no-choke',
                  'd0-hid-boost', 'game-knee-policy', 'bright-idle-l3', 'panel-off-park', 'bright-save-policy',
-                 'desktop-compose-save')
+                 'desktop-compose-save', 'desktop-state')
     for scenario in scenarios:
         run([str(exe), scenario])
 

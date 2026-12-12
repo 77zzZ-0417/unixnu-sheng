@@ -93,6 +93,9 @@ volatile uint32_t sheng_thermal_pressure_level;
 volatile uint32_t sheng_power_mode;
 volatile uint32_t sheng_sched_low_power;
 volatile uint32_t sheng_gpu_busy_pm = 450u;
+volatile uint32_t sheng_gpu_work_mhz = 0u;
+static std::atomic<unsigned> gHostDesktopChanged{0};
+void sheng_disp_dfps_desktop_changed(void) { gHostDesktopChanged.fetch_add(1, std::memory_order_relaxed); }
 int sheng_edge_prime_cpu = 7;
 static std::atomic<bool> gHostGpuRenderActive{true};
 static std::atomic<uint32_t> gHostPrimeRole{3u};
@@ -2791,6 +2794,47 @@ static int brightSavePolicyTest() {
     return 0;
 }
 
+static int desktopStateTest() {
+    // Sticky desktop-compositing state (Wave B2 v2): hysteresis so a stray heavy window does not throw L3/DDR/GPU back to the top.
+    sheng_desktop_compose_state st = {};
+    // Enters only after 4 consecutive light compositing windows.
+    for (int i = 0; i < 3; ++i) CHECK(sheng_desktop_compose_step(&st, 1, 0, 0, 0, 300u, 120u) == 0);
+    CHECK(sheng_desktop_compose_step(&st, 1, 0, 0, 0, 300u, 120u) == 1);
+    // A single heavy window (CPU 950, GPU 600 MHz of work) does not leave: the averages absorb it.
+    CHECK(sheng_desktop_compose_step(&st, 1, 0, 0, 0, 950u, 600u) == 1);
+    CHECK(sheng_desktop_compose_step(&st, 1, 0, 0, 0, 300u, 120u) == 1);
+    // A WindowServer thread around 72% busy stays in (the average sits below the 900 exit).
+    for (int i = 0; i < 40; ++i) CHECK(sheng_desktop_compose_step(&st, 1, 0, 0, 0, (i & 1) ? 860u : 600u, 240u) == 1);
+    // Sustained CPU saturation leaves once the average reaches 900.
+    int left = 0;
+    for (int i = 0; i < 40 && !left; ++i) left = sheng_desktop_compose_step(&st, 1, 0, 0, 0, 1000u, 120u) == 0;
+    CHECK(left);
+    // Hard exits at once: HID boost, a sustained render workload (game), no compositing, panel off.
+    st = {};
+    for (int i = 0; i < 4; ++i) (void)sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 50u);
+    CHECK(st.active == 1);
+    CHECK(sheng_desktop_compose_step(&st, 1, 0, 1, 0, 100u, 50u) == 0);   // boost
+    for (int i = 0; i < 4; ++i) (void)sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 50u);
+    CHECK(sheng_desktop_compose_step(&st, 1, 1, 0, 0, 100u, 50u) == 0);   // render workload
+    for (int i = 0; i < 4; ++i) (void)sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 50u);
+    CHECK(sheng_desktop_compose_step(&st, 0, 0, 0, 0, 100u, 50u) == 0);   // nothing composited
+    for (int i = 0; i < 4; ++i) (void)sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 50u);
+    CHECK(sheng_desktop_compose_step(&st, 1, 0, 0, 1, 100u, 50u) == 0);   // panel off
+    // GPU work in MHz at 100% busy (clock independent): leaves at 380, re-enters only under 300.
+    st = {};
+    for (int i = 0; i < 4; ++i) (void)sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 250u);
+    CHECK(st.active == 1);
+    left = 0;
+    for (int i = 0; i < 40 && !left; ++i) left = sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 500u) == 0;
+    CHECK(left);
+    int back = 0;
+    for (int i = 0; i < 6 && !back; ++i) back = sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 340u);
+    CHECK(!back);                                                          // 340 is between 300 and 380: stays out
+    for (int i = 0; i < 60 && !back; ++i) back = sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 200u);
+    CHECK(back);
+    return 0;
+}
+
 static int desktopComposeSaveTest() {
     // Wave B2 (bright_save=2): WindowServer/UI compositing (framing without a sustained render workload, light GPU,
     // no HID boost) no longer forces DDR tier 2 + ACV perfmode or the top L3 level.
@@ -2858,6 +2902,7 @@ int main(int argc, char **argv) {
     else if (scenario == "panel-off-park") result = panelOffParkTest();
     else if (scenario == "bright-save-policy") result = brightSavePolicyTest();
     else if (scenario == "desktop-compose-save") result = desktopComposeSaveTest();
+    else if (scenario == "desktop-state") result = desktopStateTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;

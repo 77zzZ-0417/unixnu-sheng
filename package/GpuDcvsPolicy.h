@@ -58,6 +58,7 @@ typedef struct {
     bool touch_active;
     bool wake_active;
     int32_t gpu_mc;
+    bool desktop;               /* Wave B2 v2 (bright_save=2): the sticky desktop-compositing state from the CPU governor */
 } ShengGpuDcvsInput;
 
 typedef struct {
@@ -254,7 +255,16 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
     const unsigned tfloor = (cfg->thermal_floor >= 1u && cfg->thermal_floor <= cfg->floor) ? cfg->thermal_floor : cfg->floor;
     const bool display_bound = cfg->display_wake && in->active && in->disp_age_ns <= cfg->display_bound_ns;
 
-    if (in->sum_busy * 100ull >= in->sum_ns * 45ull || in->run_ns >= 50000000ull || display_bound) {
+    if (in->desktop && in->run_ns < 50000000ull) {
+        /* Desktop compositing: size the clock from the work for about 70% busy (peak_mhz is the 50%-busy MHz of the busiest recent
+         * span, so x 5/7) rather than jumping to the top on every display-bound wait or busy span. Work is clock independent, so the
+         * size does not chase the busy share the smaller clock shows. Reason 9. */
+        unsigned sized = sheng_gpu_level_for(in->peak_mhz * 5ull / 7ull);
+        if (sized > top) sized = top;
+        if (sized < cfg->floor) sized = cfg->floor;
+        out.want = sized;
+        out.reason = 9u;
+    } else if (in->sum_busy * 100ull >= in->sum_ns * 45ull || in->run_ns >= 50000000ull || display_bound) {
         if (display_bound && in->sum_busy * 100ull < in->sum_ns * 45ull && in->cur < top)
             out.display_boosted = true;
         out.want = top;
@@ -293,7 +303,7 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
     if (cfg->allow_boost && in->touch_active) {
         out.want = top;
         out.reason = 5u;
-    } else if (cfg->allow_boost && in->wake_active) {
+    } else if (cfg->allow_boost && in->wake_active && !in->desktop) {
         const uint64_t wake_mhz = (uint64_t)sheng_gpu_mhz[in->cur] * 2ull > 578ull ? (uint64_t)sheng_gpu_mhz[in->cur] * 2ull : 578ull;
         unsigned wake = sheng_gpu_level_for(wake_mhz);
         if (wake > top) wake = top;

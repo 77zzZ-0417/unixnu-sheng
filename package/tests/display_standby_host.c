@@ -225,6 +225,20 @@ static void test_dfps_and_vblank_constants(void)
     CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_SLEEPING, 0, 0, 0, 5000u) == 0);
     CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_FORCE_60, SHENG_DISP_STATE_AWAKE, 0, 0, 1, 0u) == 1);
     CHECK(sheng_disp_dfps_want_low(SHENG_DISP_DFPS_FORCE_60, SHENG_DISP_STATE_AWAKE, 1, 0, 0, 0u) == 0);
+    // DESKTOP (3): the AUTO idle rule, plus 60 Hz while frames keep coming in the sticky desktop-compositing state with no HID input for
+    // 500 ms; a game, HID input, panel off and sleep keep 120 Hz. Other modes ignore the desktop inputs.
+    CHECK(SHENG_DISP_DFPS_DESKTOP == 3u && SHENG_DISP_DFPS_MAX == 3u);
+    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 0u, 1, 600u) == 1);
+    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 0u, 1, 499u) == 0);
+    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 0u, 0, 5000u) == 0);
+    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 1000u, 0, 0u) == 1);
+    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 0, 1, 5000u, 1, 5000u) == 0);
+    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 1, 0, 0, 5000u, 1, 5000u) == 0);
+    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_AWAKE, 0, 1, 0, 5000u, 1, 5000u) == 0);
+    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_DESKTOP, SHENG_DISP_STATE_SLEEPING, 0, 0, 0, 5000u, 1, 5000u) == 0);
+    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 0u, 1, 5000u) == 0);
+    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_AUTO, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 1000u, 0, 0u) == 1);
+    CHECK(sheng_disp_dfps_want_low_ex(SHENG_DISP_DFPS_OFF, SHENG_DISP_STATE_AWAKE, 0, 0, 0, 5000u, 1, 5000u) == 0);
 }
 
 int main(void)

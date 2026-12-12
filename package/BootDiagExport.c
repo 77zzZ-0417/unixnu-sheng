@@ -781,7 +781,7 @@ static int unixnu_disp_dfps SYSCTL_HANDLER_ARGS {
   if (error || !req->newptr) return error;
   return sheng_display_dfps_control(1, value) < 0 ? EINVAL : 0;
 }
-static const char d_disp_dfps[] BDE_DC = "NT36532E AVR dynamic refresh (0=120Hz, 1=auto 120<->60Hz, 2=force 60Hz)";
+static const char d_disp_dfps[] BDE_DC = "NT36532E AVR dynamic refresh (0=120Hz, 1=auto 120<->60Hz when static, 2=force 60Hz, 3=auto + 60Hz during light desktop animation)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_dfps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_disp_dfps, "I", d_disp_dfps);
 
