@@ -385,10 +385,10 @@ static inline int sheng_disp_dfps_want_low(
     return idle_ms >= SHENG_DISP_DFPS_IDLE_MS ? 1 : 0;
 }
 
-// DESKTOP mode: AUTO's idle rule, plus 60 Hz while frames keep coming as long as the CPU governor's sticky desktop-compositing state
-// holds (CpuFreqSnapshot.h sheng_desktop_compose_step: no game, no HID boost, light CPU and GPU averages) and no HID input came for
-// SHENG_DISP_DFPS_HID_HOLD_MS. The compositor paces itself on the hardware VBlank, so a passive animation (a spinner, scrolling credits)
-// is composited 60 times a second instead of 120. Any HID input or a game ends it at once. Other modes ignore the extra inputs.
+// DESKTOP mode: AUTO's idle rule, plus 60 Hz while frames keep coming as long as the desktop is calm (CpuFreqProbe.cpp sheng_desktop_calm:
+// no HID boost, no sustained render workload, panel on) and no HID input came for SHENG_DISP_DFPS_HID_HOLD_MS, whatever the load. The
+// compositor paces itself on the hardware VBlank, so a passive animation (a spinner, scrolling credits) is composited 60 times a second
+// instead of 120. Any HID input or a game ends it at once. Other modes ignore the extra inputs (`desktop_active` is the calm flag).
 #define SHENG_DISP_DFPS_HID_HOLD_MS 500u
 static inline int sheng_disp_dfps_want_low_ex(
     uint32_t dfps_mode,

@@ -2795,43 +2795,59 @@ static int brightSavePolicyTest() {
 }
 
 static int desktopStateTest() {
-    // Sticky desktop-compositing state (Wave B2 v2): hysteresis so a stray heavy window does not throw L3/DDR/GPU back to the top.
+    // Sticky light-desktop state (Wave B2 v3): averages over real time (400 ms), at least 200 ms light to enter, at least 1 s in the
+    // state before a load exit, hard exits on HID boost / render workload / panel off, and the reason of the last exit.
+    const uint64_t ms = 1000000ull, w = 16ull * ms;   // a 16 ms governor window
     sheng_desktop_compose_state st = {};
-    // Enters only after 4 consecutive light compositing windows.
-    for (int i = 0; i < 3; ++i) CHECK(sheng_desktop_compose_step(&st, 1, 0, 0, 0, 300u, 120u) == 0);
-    CHECK(sheng_desktop_compose_step(&st, 1, 0, 0, 0, 300u, 120u) == 1);
-    // A single heavy window (CPU 950, GPU 600 MHz of work) does not leave: the averages absorb it.
-    CHECK(sheng_desktop_compose_step(&st, 1, 0, 0, 0, 950u, 600u) == 1);
-    CHECK(sheng_desktop_compose_step(&st, 1, 0, 0, 0, 300u, 120u) == 1);
-    // A WindowServer thread around 72% busy stays in (the average sits below the 900 exit).
-    for (int i = 0; i < 40; ++i) CHECK(sheng_desktop_compose_step(&st, 1, 0, 0, 0, (i & 1) ? 860u : 600u, 240u) == 1);
-    // Sustained CPU saturation leaves once the average reaches 900.
+    // Enters after 200 ms of light load: 12 windows (192 ms) are not enough, 13 are.
+    for (int i = 0; i < 12; ++i) CHECK(sheng_desktop_compose_step(&st, w, 0, 0, 0, 300u, 120u) == 0);
+    CHECK(sheng_desktop_compose_step(&st, w, 0, 0, 0, 300u, 120u) == 1);
+    for (int i = 0; i < 70; ++i) (void)sheng_desktop_compose_step(&st, w, 0, 0, 0, 300u, 120u);   // past the 1 s dwell
+    // A 100 ms burst of a saturated core does not leave (the 400 ms average stays far below 900).
+    for (int i = 0; i < 6; ++i) CHECK(sheng_desktop_compose_step(&st, w, 0, 0, 0, 1000u, 120u) == 1);
+    for (int i = 0; i < 40; ++i) CHECK(sheng_desktop_compose_step(&st, w, 0, 0, 0, 300u, 120u) == 1);
+    // A WindowServer thread around 72% busy stays in.
+    for (int i = 0; i < 200; ++i) CHECK(sheng_desktop_compose_step(&st, w, 0, 0, 0, (i & 1) ? 860u : 600u, 240u) == 1);
+    // Sustained saturation leaves within about a second, with the CPU as the reason.
     int left = 0;
-    for (int i = 0; i < 40 && !left; ++i) left = sheng_desktop_compose_step(&st, 1, 0, 0, 0, 1000u, 120u) == 0;
-    CHECK(left);
-    // Hard exits at once: HID boost, a sustained render workload (game), no compositing, panel off.
+    for (int i = 0; i < 80 && !left; ++i) left = sheng_desktop_compose_step(&st, w, 0, 0, 0, 1000u, 120u) == 0;
+    CHECK(left && st.last_exit == SHENG_DESKTOP_EXIT_CPU);
+    // Dwell: right after entering, a load exit waits until the state is 1 s old (here one 400 ms window sets the average at once).
     st = {};
-    for (int i = 0; i < 4; ++i) (void)sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 50u);
+    for (int i = 0; i < 13; ++i) (void)sheng_desktop_compose_step(&st, w, 0, 0, 0, 100u, 50u);
     CHECK(st.active == 1);
-    CHECK(sheng_desktop_compose_step(&st, 1, 0, 1, 0, 100u, 50u) == 0);   // boost
-    for (int i = 0; i < 4; ++i) (void)sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 50u);
-    CHECK(sheng_desktop_compose_step(&st, 1, 1, 0, 0, 100u, 50u) == 0);   // render workload
-    for (int i = 0; i < 4; ++i) (void)sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 50u);
-    CHECK(sheng_desktop_compose_step(&st, 0, 0, 0, 0, 100u, 50u) == 0);   // nothing composited
-    for (int i = 0; i < 4; ++i) (void)sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 50u);
-    CHECK(sheng_desktop_compose_step(&st, 1, 0, 0, 1, 100u, 50u) == 0);   // panel off
-    // GPU work in MHz at 100% busy (clock independent): leaves at 380, re-enters only under 300.
+    CHECK(sheng_desktop_compose_step(&st, 400ull * ms, 0, 0, 0, 1000u, 50u) == 1);
+    CHECK(sheng_desktop_compose_step(&st, 400ull * ms, 0, 0, 0, 1000u, 50u) == 1);
+    CHECK(sheng_desktop_compose_step(&st, 400ull * ms, 0, 0, 0, 1000u, 50u) == 0 && st.last_exit == SHENG_DESKTOP_EXIT_CPU);
+    // Hard exits at once, dwell or not, each with its reason: HID boost, a render workload (game), panel off.
+    const struct { int render, boost, panel; uint8_t reason; } hard[] = {
+        {0, 1, 0, SHENG_DESKTOP_EXIT_BOOST}, {1, 0, 0, SHENG_DESKTOP_EXIT_RENDER}, {0, 0, 1, SHENG_DESKTOP_EXIT_PANEL}};
+    for (const auto &h : hard) {
+        st = {};
+        for (int i = 0; i < 13; ++i) (void)sheng_desktop_compose_step(&st, w, 0, 0, 0, 100u, 50u);
+        CHECK(st.active == 1);
+        CHECK(sheng_desktop_compose_step(&st, w, h.render, h.boost, h.panel, 100u, 50u) == 0 && st.last_exit == h.reason);
+        // and no re-entry while the condition holds
+        for (int i = 0; i < 30; ++i) CHECK(sheng_desktop_compose_step(&st, w, h.render, h.boost, h.panel, 100u, 50u) == 0);
+    }
+    // GPU work in MHz at 100% busy (clock independent): leaves at 380 with the GPU as the reason, re-enters only under 300.
     st = {};
-    for (int i = 0; i < 4; ++i) (void)sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 250u);
+    for (int i = 0; i < 80; ++i) (void)sheng_desktop_compose_step(&st, w, 0, 0, 0, 100u, 250u);
     CHECK(st.active == 1);
     left = 0;
-    for (int i = 0; i < 40 && !left; ++i) left = sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 500u) == 0;
-    CHECK(left);
+    for (int i = 0; i < 120 && !left; ++i) left = sheng_desktop_compose_step(&st, w, 0, 0, 0, 100u, 500u) == 0;
+    CHECK(left && st.last_exit == SHENG_DESKTOP_EXIT_GPU);
     int back = 0;
-    for (int i = 0; i < 6 && !back; ++i) back = sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 340u);
+    for (int i = 0; i < 120 && !back; ++i) back = sheng_desktop_compose_step(&st, w, 0, 0, 0, 100u, 340u);
     CHECK(!back);                                                          // 340 is between 300 and 380: stays out
-    for (int i = 0; i < 60 && !back; ++i) back = sheng_desktop_compose_step(&st, 1, 0, 0, 0, 100u, 200u);
+    for (int i = 0; i < 120 && !back; ++i) back = sheng_desktop_compose_step(&st, w, 0, 0, 0, 100u, 200u);
     CHECK(back);
+    // A zero-length window changes nothing; a huge one is clamped to the time constant.
+    sheng_desktop_compose_state z = st;
+    (void)sheng_desktop_compose_step(&st, 0ull, 0, 0, 0, 1000u, 4000u);
+    CHECK(st.cpu_x16 == z.cpu_x16 && st.gpu_x16 == z.gpu_x16);
+    (void)sheng_desktop_compose_step(&st, 10000ull * ms, 0, 0, 0, 1000u, 200u);
+    CHECK(st.cpu_x16 / 16u == 1000u);
     return 0;
 }
 

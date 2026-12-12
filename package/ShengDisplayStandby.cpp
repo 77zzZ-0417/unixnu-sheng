@@ -24,7 +24,7 @@ int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx, 
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
 bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
-extern volatile uint32_t sheng_desktop_compose_active __attribute__((weak_import));   // CpuFreqProbe.cpp, DFPS desktop mode
+extern volatile uint32_t sheng_desktop_calm __attribute__((weak_import));   // CpuFreqProbe.cpp, DFPS desktop mode
 void sheng_battery_charge_limit_refresh(void) __attribute__((weak_import));
 }
 
@@ -734,8 +734,8 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                 const uint64_t idleMs = lastAct ? (elapsedUs(lastAct) / 1000ull) : 0ull;
                 const uint64_t lastHid = __atomic_load_n(&st->lastHidAbs, __ATOMIC_ACQUIRE);
                 const uint64_t hidIdleMs = lastHid ? (elapsedUs(lastHid) / 1000ull) : 0ull;
-                const int desktopActive = (&sheng_desktop_compose_active &&
-                                           __atomic_load_n(&sheng_desktop_compose_active, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+                const int desktopActive = (&sheng_desktop_calm &&
+                                           __atomic_load_n(&sheng_desktop_calm, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
                 const int gpuAct = (&sheng_sched_has_active_gpu_render && sheng_sched_has_active_gpu_render()) ? 1 : 0;
                 const bool wantLow = sheng_disp_dfps_want_low_ex(
                     st->dfpsMode, st->state, st->wantOff ? 1 : 0, st->inSystemSleep ? 1 : 0, gpuAct, idleMs,
@@ -1030,16 +1030,16 @@ extern "C" void sheng_disp_dfps_note_activity(void) {
     if (!st) return;
     __atomic_store_n(&st->lastActivityAbs, mach_absolute_time(), __ATOMIC_RELEASE);
     if (__builtin_expect(__atomic_load_n(&st->dfpsHwActive, __ATOMIC_ACQUIRE) != 0u, 0)) {
-        // DESKTOP mode keeps 60 Hz through flips while the desktop state holds: no wakeup per frame (the worker hears of the state
-        // ending from sheng_disp_dfps_desktop_changed).
-        if (__atomic_load_n(&st->dfpsMode, __ATOMIC_RELAXED) == SHENG_DISP_DFPS_DESKTOP && &sheng_desktop_compose_active &&
-            __atomic_load_n(&sheng_desktop_compose_active, __ATOMIC_ACQUIRE) != 0u) return;
+        // DESKTOP mode keeps 60 Hz through flips while the desktop is calm: no wakeup per frame (the worker hears of calm ending from
+        // sheng_disp_dfps_desktop_changed).
+        if (__atomic_load_n(&st->dfpsMode, __ATOMIC_RELAXED) == SHENG_DISP_DFPS_DESKTOP && &sheng_desktop_calm &&
+            __atomic_load_n(&sheng_desktop_calm, __ATOMIC_ACQUIRE) != 0u) return;
         thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     }
 }
 
-// The CPU governor's sticky desktop-compositing state changed (CpuFreqProbe.cpp): in DESKTOP mode the worker looks again at once, so HID
-// input or a game, which end the state within a governor window, bring 120 Hz back without waiting for the 100 ms poll.
+// The CPU governor saw the desktop stop being calm (CpuFreqProbe.cpp: HID boost, a render workload or panel off): in DESKTOP mode the
+// worker looks again at once, so input or a game brings 120 Hz back within a governor window instead of the 100 ms poll.
 extern "C" void sheng_disp_dfps_desktop_changed(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || __atomic_load_n(&st->dfpsMode, __ATOMIC_RELAXED) != SHENG_DISP_DFPS_DESKTOP) return;

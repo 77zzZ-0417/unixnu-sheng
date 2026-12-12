@@ -196,26 +196,44 @@ static inline int sheng_cpufreq_desktop_compose(
             gpu_busy_pm < 400u && max_busy_pm < 700u) ? 1 : 0;
 }
 
-/* Wave B2 v2 sticky desktop-compositing state. The per-window classifier above flickers under a busy compositor (a WindowServer thread at
- * ~70% has many windows over 700 pm), and since raising is immediate and lowering waits for a hold, L3, DDR and the GPU never came down.
- * The state follows smoothed loads instead: the busiest CPU (per mille) and the GPU's work in MHz at 100% busy (clock independent, so a
- * lower GPU clock chosen because of this state does not push it out). Enter after 4 consecutive windows with CPU < 800 and GPU < 300;
- * leave when either average reaches 900 / 380. HID boost, a sustained render workload, no compositing and panel off leave at once.
- * Averages are exponential with a 1/8 weight per window, kept x16. */
+/* Wave B2 v3 sticky light-desktop state (drives bright_save=2 L3/DDR and GPU DCVS sizing). v2 smoothed per governor window, but the
+ * window is ~8-16 ms under load, so its 1/8 weight was a ~64 ms time constant: a 0.1 s burst of one saturated core left the state, and
+ * on hardware it flipped about every 3 s. The averages now run over real time (time constant 400 ms) of the busiest CPU (per mille)
+ * and the GPU's work in MHz at 100% busy (clock independent, so a lower clock chosen because of this state does not push it out).
+ * Enter after 200 ms with CPU < 800 and GPU < 300; leave when either average reaches 900 / 380, but only once the state is 1 s old.
+ * HID boost, a sustained render workload and panel off leave at once, dwell or not. last_exit says why it last left. */
+#define SHENG_DESKTOP_EXIT_NONE   0u
+#define SHENG_DESKTOP_EXIT_CPU    1u
+#define SHENG_DESKTOP_EXIT_GPU    2u
+#define SHENG_DESKTOP_EXIT_BOOST  3u
+#define SHENG_DESKTOP_EXIT_RENDER 4u
+#define SHENG_DESKTOP_EXIT_PANEL  5u
+#define SHENG_DESKTOP_EXIT_COUNT  6u
 struct sheng_desktop_compose_state {
     uint32_t cpu_x16;
     uint32_t gpu_x16;
-    uint8_t enter;
+    uint64_t enter_ns;
+    uint64_t dwell_ns;
     uint8_t active;
+    uint8_t last_exit;
 };
 #define SHENG_DESKTOP_CPU_ENTER_PM 800u
 #define SHENG_DESKTOP_CPU_EXIT_PM 900u
 #define SHENG_DESKTOP_GPU_ENTER_MHZ 300u
 #define SHENG_DESKTOP_GPU_EXIT_MHZ 380u
-#define SHENG_DESKTOP_ENTER_WINDOWS 4u
+#define SHENG_DESKTOP_TAU_NS 400000000ull
+#define SHENG_DESKTOP_ENTER_NS 200000000ull
+#define SHENG_DESKTOP_DWELL_NS 1000000000ull
+static inline uint32_t sheng_desktop_ema_x16(uint32_t avg_x16, uint32_t sample, uint64_t dt_ns)
+{
+    if (dt_ns >= SHENG_DESKTOP_TAU_NS) return sample * 16u;
+    const int64_t target = (int64_t)sample * 16;
+    const int64_t next = (int64_t)avg_x16 + (target - (int64_t)avg_x16) * (int64_t)dt_ns / (int64_t)SHENG_DESKTOP_TAU_NS;
+    return next < 0 ? 0u : (uint32_t)next;
+}
 static inline int sheng_desktop_compose_step(
     struct sheng_desktop_compose_state *st,
-    int framing,
+    uint64_t dt_ns,
     int render_framing,
     int boost,
     int panel_off,
@@ -225,25 +243,35 @@ static inline int sheng_desktop_compose_step(
     if (!st) return 0;
     const uint32_t cpu = max_busy_pm > 1000u ? 1000u : max_busy_pm;
     const uint32_t gpu = gpu_work_mhz > 4000u ? 4000u : gpu_work_mhz;
-    st->cpu_x16 = st->cpu_x16 - st->cpu_x16 / 8u + cpu * 2u;
-    st->gpu_x16 = st->gpu_x16 - st->gpu_x16 / 8u + gpu * 2u;
+    st->cpu_x16 = sheng_desktop_ema_x16(st->cpu_x16, cpu, dt_ns);
+    st->gpu_x16 = sheng_desktop_ema_x16(st->gpu_x16, gpu, dt_ns);
     const uint32_t cpu_avg = st->cpu_x16 / 16u, gpu_avg = st->gpu_x16 / 16u;
-    if (!framing || render_framing || boost || panel_off) {
+    if (boost || render_framing || panel_off) {
+        if (st->active) st->last_exit = boost ? SHENG_DESKTOP_EXIT_BOOST : render_framing ? SHENG_DESKTOP_EXIT_RENDER : SHENG_DESKTOP_EXIT_PANEL;
         st->active = 0u;
-        st->enter = 0u;
+        st->enter_ns = 0u;
+        st->dwell_ns = 0u;
         return 0;
     }
     if (st->active) {
-        if (cpu_avg >= SHENG_DESKTOP_CPU_EXIT_PM || gpu_avg >= SHENG_DESKTOP_GPU_EXIT_MHZ) {
+        st->dwell_ns += dt_ns;
+        if (st->dwell_ns >= SHENG_DESKTOP_DWELL_NS &&
+            (cpu_avg >= SHENG_DESKTOP_CPU_EXIT_PM || gpu_avg >= SHENG_DESKTOP_GPU_EXIT_MHZ)) {
+            st->last_exit = cpu_avg >= SHENG_DESKTOP_CPU_EXIT_PM ? SHENG_DESKTOP_EXIT_CPU : SHENG_DESKTOP_EXIT_GPU;
             st->active = 0u;
-            st->enter = 0u;
+            st->enter_ns = 0u;
+            st->dwell_ns = 0u;
         }
         return st->active;
     }
     if (cpu_avg < SHENG_DESKTOP_CPU_ENTER_PM && gpu_avg < SHENG_DESKTOP_GPU_ENTER_MHZ) {
-        if (++st->enter >= SHENG_DESKTOP_ENTER_WINDOWS) st->active = 1u;
+        st->enter_ns += dt_ns;
+        if (st->enter_ns >= SHENG_DESKTOP_ENTER_NS) {
+            st->active = 1u;
+            st->dwell_ns = 0u;
+        }
     } else {
-        st->enter = 0u;
+        st->enter_ns = 0u;
     }
     return st->active;
 }
