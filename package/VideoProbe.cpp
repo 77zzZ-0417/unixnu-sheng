@@ -673,6 +673,9 @@ bool start()
 }  // namespace
 
 extern "C" void qcom_iris_video_publish(void) __attribute__((weak_import));
+// For ShengSleepSystem.cpp's sleep and wake sets: 1 once this driver voted MMCX and MXC at nominal and MM1 on (they are never lowered).
+extern "C" int sheng_video_sleep_votes(void) {return v.voted ? 1 : 0;}
+
 extern "C" void sheng_video_probe(void)
 {
     unsigned enabled = 1;   /* sheng-video=0 leaves the VPU off and VideoToolbox its own codecs */

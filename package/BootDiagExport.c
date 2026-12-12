@@ -721,6 +721,24 @@ static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_s
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
 
+extern int sheng_sleep_system_control(int set, int value) __attribute__((weak_import));
+extern int sheng_sleep_system_stats(uint32_t out[8]) __attribute__((weak_import));
+static int unixnu_sleep_system SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_sleep_system_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_sleep_system_control(0, 0);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int rc = sheng_sleep_system_control(1, value);
+  return rc == -2 ? EINVAL : rc == -1 ? ENOMEM : rc ? ENODEV : 0;
+}
+static const char d_sleep_system[] BDE_DC =
+    "System-level sleep: 1=RPMh sleep/wake sets, 2=lid PDC wake pin, 4=also drop xo.lvl (with 1); 0=off";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_system, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_sleep_system, "I", d_sleep_system);
+
 extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
 static int unixnu_ufs_ah8 SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -1444,6 +1462,14 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile int32_t *ws = &boot_reset_wdt_sleep ? boot_reset_wdt_sleep : NULL;
     DD_PUT(f_sdp, armcpu_sleep_deep[0], armcpu_sleep_deep[1], armcpu_sleep_deep[2], armcpu_sleep_deep[3], armcpu_sleep_deep[4],
            (int32_t)armcpu_sleep_deep[5], armcpu_sleep_deep[6], armcpu_sleep_deep[7], ws ? ws[0] : 0, ws ? ws[1] : 0, ws ? ws[2] : 0);
+  }
+  if (&sheng_sleep_system_stats && &sheng_sleep_system_control) {
+    uint32_t sy[8];
+    if (sheng_sleep_system_stats(sy)) {
+      static const char f_ssy[] BL_DC_STR =
+        "[sleep sys] en=%d sets=%u cleared=%u votes=%u pdc=0x%x lid_armed=%u lid_wakes=%u err=%d awake_irq=%u\n";
+      DD_PUT(f_ssy, sheng_sleep_system_control(0, 0), sy[0], sy[1], sy[2], sy[3], sy[4], sy[5], (int32_t)sy[6], sy[7]);
+    }
   }
   if (&armcpu_stats_row) {
     char crow[256];

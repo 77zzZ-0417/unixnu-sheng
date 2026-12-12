@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Host tests of system-level platform sleep (HANDOFF TODO-3.1, second stage): the RPMh sleep/wake sets and PDC wake pin words
-(package/ShengSleepSystem.h, package/QcomRpmh.c, package/tests/sheng_sleep_system_host.c)."""
+(package/ShengSleepSystem.h, package/QcomRpmh.c, package/tests/sheng_sleep_system_host.c), then the driver wiring
+(package/ShengSleepSystem.cpp, ShengSleep.cpp, BootDiagExport.c, the builder)."""
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,3 +21,46 @@ with tempfile.TemporaryDirectory() as tmp:
         raise SystemExit('FAIL: sheng sleep system host tests')
     print(result.stdout.strip())
 
+
+def fail(message):
+    raise SystemExit(f'FAIL: {message}')
+
+
+system_src = (PACKAGE / 'ShengSleepSystem.cpp').read_text()
+for marker in ('ShengSleepSystem.h', 'sheng_sleep_rpmh_plan', 'sheng_sleep_rpmh_clear', 'sheng_pdc_cfg_word', 'sheng_pdc_lid_arm',
+               'armcpu_spi_attach', 'SHENG_PDC_LID_INTID', 'sheng_sleep_system_prepare', 'sheng_sleep_system_restore',
+               'sheng_sleep_system_control', 'sheng_cpufreq_mem_sleep_votes', 'sheng_video_sleep_votes', 'xo.lvl'):
+    if marker not in system_src:
+        fail(f'ShengSleepSystem.cpp missing {marker!r}')
+# Default off: nothing is armed unless the control was set.
+if not re.search(r'volatile uint32_t sheng_sleep_system_enabled\s*;', system_src):
+    fail('sheng_sleep_system_enabled must be a zero-initialized global (default off)')
+# Active TCSes (0..2) belong to the drivers that vote; the sets only use 3..6.
+for forbidden in ('qcom_rpmh_active_request', 'CONTROL_TRIGGER'):
+    if forbidden in system_src:
+        fail(f'ShengSleepSystem.cpp must not send active requests ({forbidden!r})')
+
+sleep_src = (PACKAGE / 'ShengSleep.cpp').read_text()
+for marker in ('sheng_sleep_system_prepare', 'sheng_sleep_system_restore', 'sheng_sleep_system_wake_spi', 'SHENG_PDC_LID_INTID'):
+    if marker not in sleep_src:
+        fail(f'ShengSleep.cpp missing {marker!r}')
+prepare = sleep_src[sleep_src.index('void prepare()'):sleep_src.index('int shouldWake(')]
+restore = sleep_src[sleep_src.index('void restore()'):sleep_src.index('void tick()')]
+if 'sheng_sleep_system_prepare' not in prepare or 'sheng_sleep_system_restore' not in restore:
+    fail('the system-level sets must be written in prepare and taken back in restore')
+
+export_src = (PACKAGE / 'BootDiagExport.c').read_text()
+for marker in ('unixnu_sleep_system', 'sheng_sleep_system_control', 'sheng_sleep_system_stats', '[sleep sys]'):
+    if marker not in export_src:
+        fail(f'BootDiagExport.c missing {marker!r}')
+if 'unixnu_sleep_system, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,' not in export_src:
+    fail('kern.unixnu_sleep_system must be root-only RW (no CTLFLAG_ANYBODY)')
+
+for name, needle in (('CpuFreqProbe.cpp', 'sheng_cpufreq_mem_sleep_votes'), ('VideoProbe.cpp', 'sheng_video_sleep_votes')):
+    if needle not in (PACKAGE / name).read_text():
+        fail(f'{name} missing {needle!r}')
+
+builder = (ROOT / 'scripts/build-gop-legacy-display-27.py').read_text()
+if "'ShengSleepSystem.cpp'" not in builder or "'ShengSleepSystem.h'" not in builder:
+    fail('build-gop-legacy-display-27.py does not build ShengSleepSystem.cpp')
+print('sleep system wiring: PASS')

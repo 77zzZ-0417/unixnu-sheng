@@ -48,6 +48,7 @@
 #include "AppsSmmuLock.h"
 #include "CpuFreqSnapshot.h"
 #include "QcomRpmh.h"
+#include "ShengSleepSystem.h"
 #include "ShengPowerPolicy.h"
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
@@ -1611,6 +1612,21 @@ extern "C" void sheng_cpufreq_poll(void) {
 
 extern "C" void sheng_cpufreq_sleep_quiesce(void) {
     quiesceForSleep();
+}
+
+// The DDR/LLCC votes this governor holds in the apps RSC, for ShengSleepSystem.cpp's sleep and wake sets: SH0, MC0, ACV in the order
+// applyMemBcmTier sends them, with what was sent last (the request in flight, when one is). Nothing before the first vote: until then
+// the apps vote is the boot loader's, which the sets must not overwrite. Called on the boot core with the other cores off.
+extern "C" unsigned sheng_cpufreq_mem_sleep_votes(ShengRpmhVote *out, unsigned capacity) {
+    if (!out || !gMemBcm.ready || (!gMemBcm.sends && !gMemBcm.inFlight)) return 0;
+    const bool pending = gMemBcm.inFlight;
+    const uint32_t sh0 = pending ? gMemBcm.pendingSh0 : gMemBcm.sh0Vote, mc0 = pending ? gMemBcm.pendingMc0 : gMemBcm.mc0Vote;
+    const uint32_t acv = pending ? gMemBcm.pendingAcv : gMemBcm.acvVote;
+    unsigned n = 0;
+    if (gMemBcm.sh0.found && n < capacity) out[n++] = {gMemBcm.sh0.address, sh0, sh0, 1, gMemBcm.sh0.vcd};
+    if (gMemBcm.mc0.found && n < capacity) out[n++] = {gMemBcm.mc0.address, mc0, mc0, 1, gMemBcm.mc0.vcd};
+    if (gMemBcm.acv.found && n < capacity) out[n++] = {gMemBcm.acv.address, 0, acv, 1, gMemBcm.acv.vcd};
+    return n;
 }
 
 extern "C" int sheng_cpufreq_panel_off_park_control(int set, int value) {
