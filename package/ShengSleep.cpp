@@ -58,10 +58,10 @@ extern "C" void boot_reset_watchdog_ping(void) __attribute__((weak_import));   /
 extern "C" int boot_reset_watchdog_sleep_suspend(void) __attribute__((weak_import));   // BootReset.c
 extern "C" void boot_reset_watchdog_sleep_resume(void) __attribute__((weak_import));   // BootReset.c
 extern "C" int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) __attribute__((weak_import));   // ArmCpu
-extern "C" void sheng_sleep_system_prepare(int lid_closed) __attribute__((weak_import));   // ShengSleepSystem.cpp
-extern "C" void sheng_sleep_system_restore(void) __attribute__((weak_import));             // ShengSleepSystem.cpp
-extern "C" void sheng_sleep_system_note_pdc_wake(void) __attribute__((weak_import));       // ShengSleepSystem.cpp
-extern "C" uint32_t sheng_sleep_system_wake_spi(void) __attribute__((weak_import));        // ShengSleepSystem.cpp
+extern "C" void sheng_sleep_system_prepare(int lid_closed);      // ShengSleepSystem.cpp (same board archive: no weak import, no GOT entry in __DATA)
+extern "C" void sheng_sleep_system_restore(void);                // ShengSleepSystem.cpp
+extern "C" void sheng_sleep_system_note_pdc_wake(void);          // ShengSleepSystem.cpp
+extern "C" uint32_t sheng_sleep_system_wake_spi(void);           // ShengSleepSystem.cpp
 extern "C" {extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));}
 extern "C" {extern volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));}
 // [0] stage (1 probing, 2 registered, negatives: the step that failed), [1] sleeps, [2] lid wakes, [3] power wakes, [4] lid reads closed
@@ -109,7 +109,7 @@ void prepare() {
     // moving while asleep raises the summary.
     if (sheng_sleep_clear_lid_status(lidClosed())) *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
     barrier();
-    if (sheng_sleep_system_prepare) sheng_sleep_system_prepare(lidPdc ? 1 : 0);
+    sheng_sleep_system_prepare(lidPdc ? 1 : 0);
     sheng_sleep_stats[1] = sheng_sleep_stats[1] + 1;
 }
 
@@ -123,9 +123,9 @@ int shouldWake(uint32_t intid) {
     }
     if (intid == SHENG_SLEEP_POWER_INTID && sheng_buttons_sleep_check && sheng_buttons_sleep_check()) {gSource = ShengWakePower; return 1;}
     // The lid through the PDC (level high = open): nothing latched to clear; a closed lid here is a glitch the wait rides out.
-    if (intid == SHENG_PDC_LID_INTID && sheng_sleep_system_wake_spi && sheng_sleep_system_wake_spi() == intid) {
+    if (intid == SHENG_PDC_LID_INTID && sheng_sleep_system_wake_spi() == intid) {
         if (sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL) && !lidClosed()) {
-            if (sheng_sleep_system_note_pdc_wake) sheng_sleep_system_note_pdc_wake();
+            sheng_sleep_system_note_pdc_wake();
             gSource = ShengWakeLid;
             return 1;
         }
@@ -135,7 +135,7 @@ int shouldWake(uint32_t intid) {
 }
 
 void restore() {
-    if (sheng_sleep_system_restore) sheng_sleep_system_restore();
+    sheng_sleep_system_restore();
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
         if (sheng_sleep_pin_usable(i) && gAsleep[i] != gSaved[i]) *reg(i, kIntrCfg) = gSaved[i];
     }
