@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* RPMh for a remote processor's proxy votes: find a resource in the AOP command database (cmd-db) and turn a level into the index the
- * ARC resource takes, and describe the register writes of one active-only request in a TCS of the application processor's RSC, for
- * both register layouts (the RSC's major version 3 moved the TCS registers). Nothing here touches hardware: the owner applies the
+ * ARC resource takes, and describe the register writes of one active-only request in a TCS of the application processor's RSC, or of
+ * a sleep or wake set, for both register layouts (the RSC's major version 3 moved the TCS registers). Nothing here touches hardware: the owner applies the
  * writes and waits for the TCS done interrupt. */
 #ifndef QCOM_RPMH_H
 #define QCOM_RPMH_H
@@ -43,6 +43,14 @@ unsigned qcom_rpmh_active_request(const QcomRscLayout *l, unsigned tcs, const ui
                                   QcomRpmhWrite *writes, unsigned capacity);
 /* The writes that return the TCS to idle after its done interrupt. */
 unsigned qcom_rpmh_finish(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *writes, unsigned capacity);
+/* The writes of a sleep or wake set (rpmh-rsc.c __tcs_buffer_write): count (<= 4) data commands in TCS tcs, one of the RSC's sleep or
+ * wake TCSes, then their command enables. No control write and no trigger: the RSC sends the sleep set itself when the subsystem
+ * powers down and the wake set when it comes back. response: ask for completion (rpmh.c: wake sets are always complete, sleep sets
+ * are not). Returns the number of writes, 0 on bad arguments. */
+unsigned qcom_rpmh_set_request(const QcomRscLayout *l, unsigned tcs, const uint32_t *addresses, const uint32_t *values, unsigned count,
+                               int response, QcomRpmhWrite *writes, unsigned capacity);
+/* The write that empties a sleep or wake TCS (rpmh_rsc_invalidate): its command enables off. */
+unsigned qcom_rpmh_invalidate(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *writes, unsigned capacity);
 
 #ifdef __cplusplus
 }
