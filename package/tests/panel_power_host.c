@@ -35,7 +35,10 @@ static void long_packet_layout(void)
 
 static unsigned be16(const uint8_t *p) {return (unsigned)p[0] << 8 | p[1];}
 
-// drm_dsc_helper.c as dsi_populate_dsc_params uses it: DSC 1.1 pre-SCR, 8 bpc, 8 bpp, 762 x 16 slices, the whole 3048 x 2032 picture.
+// DSC 1.1 pre-SCR, 8 bpc, 8 bpp, 762 x 16 slices, 3048 x 2032 picture:
+// - with first_line_bpg_offset=13 (matching the bootloader's DPU 9.0 DSC encoder left live across standby) for sheng_nt36532e_pps
+//   and the panel's page-0x10 DSC registers 0x91 (16 B) and 0x92 (2 B);
+// - with first_line_bpg_offset=12 (Linux drm_dsc_helper.c default when 0) still matching drm_dsc_compute_rc_parameters.
 static void pps_fields(void)
 {
     uint8_t p[128];
@@ -47,13 +50,13 @@ static void pps_fields(void)
     CHECK(be16(p + 6) == 2032 && be16(p + 8) == 3048);
     CHECK(be16(p + 10) == 16 && be16(p + 12) == 762 && be16(p + 14) == 762);
     CHECK(p[16] == 0x02 && p[17] == 0x00);     // initial_xmit_delay 512
-    CHECK(be16(p + 18) == 637);                // initial_dec_delay
+    CHECK(be16(p + 18) == 669);                // initial_dec_delay (0x029d) with first_line_bpg_offset=13
     CHECK(p[20] == 0 && p[21] == 32);          // initial_scale_value
-    CHECK(be16(p + 22) == 454);                // scale_increment_interval
-    CHECK(p[24] == 0 && p[25] == 10);          // scale_decrement_interval
-    CHECK(p[26] == 0 && p[27] == 12);          // first_line_bpg_offset
-    CHECK(be16(p + 28) == 1639 && be16(p + 30) == 1154);
-    CHECK(be16(p + 32) == 6144 && be16(p + 34) == 4336);
+    CHECK(be16(p + 22) == 433);                // scale_increment_interval (0x01b1)
+    CHECK(p[24] == 0 && p[25] == 10);          // scale_decrement_interval (0x000a)
+    CHECK(p[26] == 0 && p[27] == 13);          // first_line_bpg_offset (DSIDSCProfileID=4)
+    CHECK(be16(p + 28) == 1775 && be16(p + 30) == 1154);   // nfl_bpg_offset 0x06ef, slice_bpg_offset 0x0482
+    CHECK(be16(p + 32) == 6144 && be16(p + 34) == 4336);   // initial_offset, final_offset 0x10f0
     CHECK(p[36] == 3 && p[37] == 12);
     CHECK(be16(p + 38) == 8192 && p[40] == 6 && p[41] == 11 && p[42] == 11 && p[43] == 0x33);
     const uint8_t thresh[14] = {14, 28, 42, 56, 70, 84, 98, 105, 112, 119, 121, 123, 125, 126};
@@ -62,6 +65,24 @@ static void pps_fields(void)
                                  0x2b74, 0x3b74, 0x6bf4};
     for (unsigned i = 0; i < 15; ++i) CHECK(be16(p + 58 + 2 * i) == ranges[i]);
     for (unsigned i = 88; i < 128; ++i) CHECK(p[i] == 0);
+
+    // Novatek page-0x10 DSC registers 0x91 (16 payload bytes) and 0x92 (2 payload bytes), derived from the same RC model.
+    uint8_t r91[17], r92[3];
+    CHECK(sheng_nt36532e_dsc_regs(r91, r92) == 0);
+    const uint8_t want91[17] = {0x91, 0x89, 0x28, 0x00, 0x10, 0xd2, 0x00, 0x02, 0x9d,
+                                0x01, 0xb1, 0x00, 0x0a, 0x06, 0xef, 0x04, 0x82};
+    const uint8_t want92[3] = {0x92, 0x10, 0xf0};
+    CHECK(memcmp(r91, want91, sizeof want91) == 0);
+    CHECK(memcmp(r92, want92, sizeof want92) == 0);
+
+    // Default first_line_bpg_offset (0 -> 12) keeps exact drm_dsc_helper.c parity.
+    const ShengDscInput in12 = {1, 1, 8, 1, 0, 8u << 4, 3048, 2032, 762, 16};
+    CHECK(sheng_dsc_pps(&in12, p) == 0);
+    CHECK(p[27] == 12 && be16(p + 18) == 637 && be16(p + 22) == 454 && be16(p + 28) == 1639 && be16(p + 30) == 1154);
+
+    // Out-of-range first_line_bpg_offset (> 15 cannot fit the 4-bit field of reg 0x91 byte 5) is rejected.
+    const ShengDscInput bad = {1, 1, 8, 1, 16, 8u << 4, 3048, 2032, 762, 16};
+    CHECK(sheng_dsc_nt36532e_regs(&bad, r91, r92) == -22);
 }
 
 // panel-novatek-nt36532e.c sheng_tianma_init_sequence: 88 commands, the PPS, then 3 more (the 120/60 Hz frame rate controls); the
@@ -71,7 +92,8 @@ static void init_sequence_matches_linux(void)
     CHECK(SHENG_NT36532E_PRE_PPS == 88 && SHENG_NT36532E_POST_PPS == 3);
     const ShengPanelCmd *pre = sheng_nt36532e_pre_pps, *post = sheng_nt36532e_post_pps;
     CHECK(pre[0].len == 2 && pre[0].bytes[0] == 0xff && pre[0].bytes[1] == 0x26);
-    CHECK(pre[87].len == 2 && pre[87].bytes[0] == 0x90 && pre[87].bytes[1] == 0x03);   // DSC on, then the PPS
+    CHECK(pre[10].len == 2 && pre[10].bytes[0] == 0xd1 && pre[10].bytes[1] == 0x28);   // page 0x27 reg 0xd1 matches boot panel
+    CHECK(pre[87].len == 2 && pre[87].bytes[0] == 0x90 && pre[87].bytes[1] == 0x03);   // DSC on, then 0x91/0x92 and PPS
     unsigned found3b = 0;
     for (unsigned i = 0; i < SHENG_NT36532E_PRE_PPS; ++i) {
         // every entry carries a parameter: no bare DCS command (sleep in/out, display on/off) hides in the table; 0x11 and 0x29 with

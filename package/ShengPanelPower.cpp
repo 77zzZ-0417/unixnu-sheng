@@ -127,6 +127,18 @@ extern "C" int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet
         if (!bytes || send(ctx, packet, static_cast<uint32_t>(bytes))) failed = static_cast<int>(index);
     }
     if (!failed) {
+        uint8_t reg91[17], reg92[3];
+        const int rc = sheng_nt36532e_dsc_regs(reg91, reg92);
+        const size_t b91 = rc ? 0 : sheng_dsi_pack_packet(0, SHENG_MIPI_DSI_DCS_LONG_WRITE, reg91, sizeof reg91, 1, packet, sizeof packet);
+        ++index;
+        if (!b91 || send(ctx, packet, static_cast<uint32_t>(b91))) failed = static_cast<int>(index);
+        if (!failed) {
+            const size_t b92 = sheng_dsi_pack_packet(0, SHENG_MIPI_DSI_DCS_LONG_WRITE, reg92, sizeof reg92, 1, packet, sizeof packet);
+            ++index;
+            if (!b92 || send(ctx, packet, static_cast<uint32_t>(b92))) failed = static_cast<int>(index);
+        }
+    }
+    if (!failed) {
         uint8_t pps[128];
         const int rc = sheng_nt36532e_pps(pps);
         gPanel->stats[7] = static_cast<uint32_t>(rc);

@@ -31,7 +31,8 @@ def fail(message):
 
 
 power = (PACKAGE / 'ShengPanelPower.cpp').read_text()
-for marker in ('ShengPanelPower.h', 'sheng_panel_power_plan', 'sheng_panel_pin_is_output', 'sheng_nt36532e_pps', 'sheng_dsi_pack_packet',
+for marker in ('ShengPanelPower.h', 'sheng_panel_power_plan', 'sheng_panel_pin_is_output', 'sheng_nt36532e_pps',
+               'sheng_nt36532e_dsc_regs', 'sheng_dsi_pack_packet',
                'sheng_nt36532e_pre_pps', 'sheng_nt36532e_post_pps', 'SHENG_PANEL_AVDD_GPIO', 'SHENG_PANEL_AVEE_GPIO',
                'SHENG_PANEL_RESET_GPIO', 'volatile uint32_t sheng_panel_bias_sleep;'):
     if marker not in power:

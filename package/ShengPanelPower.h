@@ -102,7 +102,7 @@ typedef struct {uint8_t len; uint8_t bytes[7];} ShengPanelCmd;
 // sheng_tianma_init_sequence up to the PPS (the last one turns the panel's DSC on).
 static const ShengPanelCmd sheng_nt36532e_pre_pps[SHENG_NT36532E_PRE_PPS] = {
     {2, {0xff, 0x26}}, {2, {0xfb, 0x01}}, {3, {0xcd, 0x3a, 0x46}}, {3, {0xce, 0x39, 0x46}}, {2, {0xff, 0x25}}, {2, {0xfb, 0x01}},
-    {2, {0x05, 0x00}}, {2, {0xff, 0x27}}, {2, {0xfb, 0x01}}, {2, {0xd0, 0x31}}, {2, {0xd1, 0x20}}, {2, {0xd2, 0x38}},
+    {2, {0x05, 0x00}}, {2, {0xff, 0x27}}, {2, {0xfb, 0x01}}, {2, {0xd0, 0x31}}, {2, {0xd1, 0x28}}, {2, {0xd2, 0x38}},
     {2, {0xde, 0x43}}, {2, {0xdf, 0x02}}, {2, {0x13, 0x00}}, {2, {0x14, 0x11}}, {2, {0xff, 0x23}}, {2, {0xfb, 0x01}},
     {2, {0x00, 0x80}}, {2, {0x01, 0x84}}, {2, {0x05, 0xf6}}, {2, {0x06, 0x02}}, {2, {0x11, 0x03}}, {2, {0x12, 0xc7}},
     {2, {0x15, 0xae}}, {2, {0x16, 0x16}}, {2, {0x29, 0x0a}}, {2, {0x30, 0xff}}, {2, {0x31, 0xfe}}, {2, {0x32, 0xfd}},
@@ -120,11 +120,24 @@ static const ShengPanelCmd sheng_nt36532e_pre_pps[SHENG_NT36532E_PRE_PPS] = {
 static const ShengPanelCmd sheng_nt36532e_post_pps[SHENG_NT36532E_POST_PPS] = {
     {2, {0x9d, 0x01}}, {2, {0xb2, 0x91}}, {2, {0xb3, 0x40}}};
 
-// sheng_tianma_desc.dsc with the whole picture (dsi_timing_setup: pic_width is the mode's hdisplay, both links together).
+// sheng_tianma_desc.dsc with the whole picture (dsi_timing_setup: pic_width is the mode's hdisplay, both links together)
+// and first_line_bpg_offset=13 to match the bootloader's DPU 9.0 DSC encoder (DSIDSCProfileID=4) kept powered across standby.
+static inline ShengDscInput sheng_nt36532e_dsc_input(void)
+{
+    const ShengDscInput in = {1, 1, 8, 1, 13, 8u << 4, 3048, 2032, 762, 16};
+    return in;
+}
+
 static inline int sheng_nt36532e_pps(uint8_t out[128])
 {
-    const ShengDscInput in = {1, 1, 8, 1, 8u << 4, 3048, 2032, 762, 16};
+    const ShengDscInput in = sheng_nt36532e_dsc_input();
     return sheng_dsc_pps(&in, out);
+}
+
+static inline int sheng_nt36532e_dsc_regs(uint8_t reg91[17], uint8_t reg92[3])
+{
+    const ShengDscInput in = sheng_nt36532e_dsc_input();
+    return sheng_dsc_nt36532e_regs(&in, reg91, reg92);
 }
 
 #ifdef __cplusplus
