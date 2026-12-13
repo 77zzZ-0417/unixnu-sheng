@@ -38,9 +38,17 @@ if not wake.index('sheng_wifi_link_l2(0)') < wake.index('nw_wifi_m3_request(0)')
 probe = (PACKAGE / 'WifiProbe.cpp').read_text()
 for marker in ('ShengWifiSleepLink.h', 'extern "C" int sheng_wifi_link_l2', 'sheng_pcie_cfg_save_list', 'sheng_pcie_pmcsr_word',
                'SHENG_PCIE_ELBI_PME_TURNOFF', 'sheng_pcie_ltssm_l2', 'sheng_pcie_link_up', 'SHENG_PCIE_PERST_GPIO', 'gLinkParkRequest',
-               'gLinkParked'):
+               'gLinkParked', 'SHENG_PCIE_PARF_MAP_SIZE', 'sheng_pcie_sid_crc8', 'sheng_pcie_mem_window_word'):
     if marker not in probe:
         fail(f'WifiProbe.cpp missing {marker!r}')
+# Exiting L2_IDLE on SM8550 DWC requires full host controller + QMP PHY reset and PARF/SID/RC/iATU/iMSI re-init before reading gCfg[0].
+l2_fn = probe[probe.index('extern "C" int sheng_wifi_link_l2'):probe.index('struct ControlClient')]
+l2_exit = l2_fn[l2_fn.index('if (!s.down) return 0;'):]
+for step in ('pcieHostReinit(', 'pcieSetupAtu(', 'perst(s, 1);', 'SHENG_PCIE_PARF_LTSSM_EN', 'gCfg[0] != 0x110717cbu'):
+    if step not in l2_exit:
+        fail(f'sheng_wifi_link_l2 exit path missing {step!r}')
+if not l2_exit.index('pcieHostReinit(') < l2_exit.index('perst(s, 1);') < l2_exit.index('SHENG_PCIE_PARF_LTSSM_EN') < l2_exit.index('pcieSetupAtu(') < l2_exit.index('gCfg[0] != 0x110717cbu'):
+    fail('sheng_wifi_link_l2 exit order must be: host reinit -> PERST# high -> LTSSM -> iATU -> endpoint CRS check')
 # The worker must not touch the endpoint while the link is down: the park gate comes before nw_wifi_step in the loop.
 loop = probe[probe.index('for (uint64_t n = 0;; ++n) {'):]
 if not loop.index('gLinkParkRequest') < loop.index('nw_wifi_step()'):

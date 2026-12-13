@@ -93,6 +93,18 @@ static void ltssm_states(void)
     CHECK(SHENG_PCIE_PARF_LTSSM_EN == 1u << 8 && SHENG_PCIE_PERST_GPIO == 94u);
 }
 
+static void l2_reinit_helpers(void)
+{
+    // CRC-8 (poly 7, MSB first) of 16-bit BDF for SM8550 PARF SID hash table (qcom_pcie_config_sid_1_9_0):
+    // requester 0 -> 0x00; requester 0x0001 -> 0x07; requester 0x0100 (bus 1 dev 0) -> 0x15.
+    CHECK(sheng_pcie_sid_crc8(0x0000u) == 0x00u);
+    CHECK(sheng_pcie_sid_crc8(0x0001u) == 0x07u);
+    CHECK(sheng_pcie_sid_crc8(0x0100u) == 0x15u);
+    // PCI Type 1 header memory base/limit register (+0x20): [15:4] = base[31:20], [31:20] = limit[31:20].
+    CHECK(sheng_pcie_mem_window_word(0x60200000u, 0x00e00000u) == 0x60f06020u);
+    CHECK(SHENG_PCIE_PARF_MAP_SIZE >= 0x3000u);
+}
+
 int main(void)
 {
     levels();
@@ -101,6 +113,7 @@ int main(void)
     pmcsr_d3_d0();
     find_capability();
     ltssm_states();
+    l2_reinit_helpers();
     printf("wifi sleep link host: %u checks PASS\n", checks);
     return 0;
 }

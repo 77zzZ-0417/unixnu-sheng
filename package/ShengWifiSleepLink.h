@@ -79,6 +79,7 @@ static inline uint8_t sheng_pcie_find_cap(const uint32_t cfg[64], uint8_t id)
 #define SHENG_PCIE_ELBI_SYS_CTRL 0xf24u           // DBI page offset: elbi 0x60000f20 + ELBI_SYS_CTRL 0x04
 #define SHENG_PCIE_ELBI_PME_TURNOFF (1u << 4)     // ELBI_SYS_CTRL_PME_TURNOFF_MSG
 #define SHENG_PCIE_PARF_LTSSM_EN (1u << 8)        // PARF_LTSSM LTSSM_EN
+#define SHENG_PCIE_PARF_MAP_SIZE 0x3000u          // covers PARF_DEVICE_TYPE (0x1000) and SID hash table (0x2000..0x2c00)
 #define SHENG_PCIE_PERST_GPIO 94u
 #define SHENG_PCIE_LTSSM_L0 0x11u
 #define SHENG_PCIE_LTSSM_L2_IDLE 0x15u
@@ -89,6 +90,24 @@ static inline int sheng_pcie_ltssm_l2(uint32_t port_debug0) {return (port_debug0
 static inline int sheng_pcie_link_up(uint32_t port_debug0, uint32_t port_debug1)
 {
     return (port_debug1 & (1u << 4)) && (port_debug0 & 0x3fu) == SHENG_PCIE_LTSSM_L0;
+}
+
+// qcom_pcie_config_sid_1_9_0: CRC-8 (polynomial 7, MSB first) of a 16-bit PCIe requester BDF, high byte first.
+static inline uint8_t sheng_pcie_sid_crc8(uint16_t bdf)
+{
+    uint8_t crc = 0;
+    const uint8_t bytes[2] = {(uint8_t)(bdf >> 8), (uint8_t)bdf};
+    for (unsigned i = 0; i < 2; ++i) {
+        crc ^= bytes[i];
+        for (int bit = 0; bit < 8; ++bit) crc = (crc & 0x80u) ? (uint8_t)((crc << 1) ^ 7u) : (uint8_t)(crc << 1);
+    }
+    return crc;
+}
+
+// PCI Type 1 bridge memory base/limit register (+0x20): [15:4] = base[31:20], [31:20] = limit[31:20].
+static inline uint32_t sheng_pcie_mem_window_word(uint64_t base, uint64_t size)
+{
+    return (uint32_t)(((base + size - 1u) & 0xfff00000u) | ((base >> 16) & 0xfff0u));
 }
 
 #ifdef __cplusplus
