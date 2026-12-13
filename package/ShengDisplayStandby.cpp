@@ -97,6 +97,7 @@ struct StandbyState {
     volatile uint32_t dfpsIrqHold;
     uint32_t dfpsDoneEvent;
     bool dsiAvrOn;
+    bool dfpsDsiCleanupFailed;
     uint32_t dfpsLatchesAtSwitch;
     uint64_t dfpsSwitchAbs;
     volatile uint32_t dfpsIrqApplied;
@@ -630,6 +631,16 @@ void dfpsDisableSync(StandbyState *st) {
     (void)dfpsCancelRequest(st);
     if (st->dfpsActive) applyDfpsIntf(st, false);
     dfpsDsiAvrOff(st);
+    st->dfpsDsiCleanupFailed = false;
+}
+
+void restoreDsiVideoRegs(StandbyState *st) {
+    if (!st || !st->baselineSaved) return;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!st->dsi[i].va) continue;
+        wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL), st->savedDsiCmdDmaCtrl[i]);
+        wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), st->savedDsiCtrl[i]);
+    }
 }
 // Executes Stage 1C (and Stage 1D if gateClocks) sleep entry without holding st->lock across sleeps.
 bool executeEnterStandby(StandbyState *st, bool gateClocks) {
@@ -643,6 +654,8 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks) {
 
     // 1. Send Dual-DSI LP DCS 0x28 (DISPLAY_OFF) in BLLP -> 50 ms.
     if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_OFF, true)) {
+        restoreDsiVideoRegs(st);
+        vblankResume(st);
         return false;
     }
     IOSleep(50);
@@ -651,6 +664,8 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks) {
     if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_ENTER_SLEEP_MODE, true)) {
         // Recover panel visibility before returning failure.
         (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_ON, true);
+        restoreDsiVideoRegs(st);
+        vblankResume(st);
         return false;
     }
     IOSleep(120);
@@ -677,6 +692,8 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks) {
         (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_EXIT_SLEEP_MODE, true);
         IOSleep(120);
         (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_ON, true);
+        restoreDsiVideoRegs(st);
+        vblankResume(st);
         return false;
     }
 
@@ -837,7 +854,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             }
             // Evaluate T3-2 AVR DFPS while awake (zero overhead when dfpsMode == 0 and nothing is left to undo).
             if (st->state == SHENG_DISP_STATE_AWAKE &&
-                (st->dfpsMode != SHENG_DISP_DFPS_OFF || st->dfpsActive || st->dsiAvrOn)) {
+                (st->dfpsMode != SHENG_DISP_DFPS_OFF || st->dfpsActive || (st->dsiAvrOn && !st->dfpsDsiCleanupFailed))) {
                 const uint32_t hidNow = currentHidActivity();
                 if (hidNow != st->lastHidCount) {
                     st->lastHidCount = hidNow;
@@ -868,15 +885,23 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                     st->dfpsActive ? 1 : 0, nowMs, dtMs, idleMs, hidIdleMs, gpuWork) != 0;
                 uint32_t req = 0u;
                 if (wantLow != st->dfpsActive) req = wantLow ? 1u : 2u;
-                else if (!wantLow && st->dfpsMode == SHENG_DISP_DFPS_OFF && st->dsiAvrOn) req = 3u;
-                if (req != 0u && captureBaselineIfNeeded(st) && dfpsPostLocked(st, req)) {
-                    if (req != 3u) {
-                        sheng_disp_dfps_note_switch(&st->dfpsPolicy, nowMs);
-                        st->dfpsSwitchAbs = mach_absolute_time();
-                        st->dfpsLatchesAtSwitch = &native_legacy_direct ? native_legacy_direct[3] : 0u;
+                else if (!wantLow && st->dfpsMode == SHENG_DISP_DFPS_OFF && st->dsiAvrOn && !st->dfpsDsiCleanupFailed) req = 3u;
+                if (req != 0u && captureBaselineIfNeeded(st)) {
+                    if (dfpsPostLocked(st, req)) {
+                        if (req != 3u) {
+                            sheng_disp_dfps_note_switch(&st->dfpsPolicy, nowMs);
+                            st->dfpsSwitchAbs = mach_absolute_time();
+                            st->dfpsLatchesAtSwitch = &native_legacy_direct ? native_legacy_direct[3] : 0u;
+                        } else {
+                            st->dfpsDsiCleanupFailed = false;
+                        }
+                        sampleAuditLocked(st);
+                        st->cachedRow = st->audit;
+                    } else if (req == 3u) {
+                        st->dfpsDsiCleanupFailed = true;
+                        sampleAuditLocked(st);
+                        st->cachedRow = st->audit;
                     }
-                    sampleAuditLocked(st);
-                    st->cachedRow = st->audit;
                 }
             }
             if (st->state == SHENG_DISP_STATE_AWAKE &&
@@ -1155,6 +1180,7 @@ extern "C" int sheng_display_dfps_control(int set, int value) {
     if (value < 0 || value > static_cast<int>(SHENG_DISP_DFPS_MAX)) return -2;
     IOLockLock(st->lock);
     st->dfpsMode = static_cast<uint32_t>(value);
+    if (value != 0) st->dfpsDsiCleanupFailed = false;
     __atomic_store_n(&st->lastActivityAbs, mach_absolute_time(), __ATOMIC_RELEASE);
     thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     IOLockUnlock(st->lock);
