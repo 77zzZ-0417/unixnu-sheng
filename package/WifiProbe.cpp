@@ -1172,6 +1172,7 @@ struct LinkSleep {
     unsigned count;
     uint8_t pmCap;
     bool down;
+    bool aspmWasOn;
     uint64_t perstAt;
     uint32_t stats[8];
 };
@@ -1190,6 +1191,18 @@ void perst(LinkSleep &s, int level) {
 void unpark() {
     __atomic_store_n(&gLinkParkRequest, 0u, __ATOMIC_RELEASE);
     sheng_wifi_wake();
+}
+// Clean SM8550 PCIe0 PHY + PARF + REFCLK teardown after PERST# assertion in L2 (qmp_pcie_power_off + qcom_pcie_deinit_2_7_0 +
+// msm_pcie_disable), so the subsequent wake goes through a clean REFCLK-on -> QMP PHY lock -> T_PVPERL -> PERST# rise sequence.
+void pcieHostTeardown(volatile uint32_t *g, volatile uint32_t *f, volatile uint32_t *p, volatile uint32_t *clkref) {
+    g[kPipeMux / 4] = (g[kPipeMux / 4] & ~3u) | 2u;   // park PIPE mux on TCXO before stopping PHY
+    using namespace wifi_phy;
+    p[kSwReset / 4] |= 1u;
+    p[kStartControl / 4] &= ~3u;
+    p[kPowerDownControl / 4] &= ~3u;
+    f[kParfPhyCtrl / 4] |= 1u;                        // PHY_TEST_PWR_DOWN
+    if (clkref) clkref[0x100 / 4] &= ~1u;             // TCSR_PCIE_0_CLKREF_EN off during L2
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 // Shared SM8550 PCIe0 host/PHY re-initialization (pcie-qcom.c qcom_pcie_init_2_7_0 + qmp_pcie_power_on +
 // qcom_pcie_config_sid_1_9_0 + dw_pcie_setup_rc). Used both at cold bring-up and when exiting L2_IDLE (0x15),
@@ -1300,7 +1313,16 @@ extern "C" int sheng_wifi_link_l2(int enter) {
         s.count = sheng_pcie_cfg_save_list((uint8_t)gPcieCap, (uint8_t)gMsiCap, (cfg[gMsiCap / 4] >> 23) & 1, s.offsets,
                                            SHENG_PCIE_CFG_SAVE_MAX);
         if (!s.pmCap || !s.count) {unpark(); return -4;}
+        s.aspmWasOn = (__atomic_load_n(&gAspmEnabled, __ATOMIC_ACQUIRE) != 0u);
+        if (s.aspmWasOn && gAspmLock) {
+            IOLockLock(gAspmLock);
+            (void)applyWifiAspmLocked(false);
+            IOLockUnlock(gAspmLock);
+        }
         for (unsigned i = 0; i < s.count; ++i) s.saved[i] = gCfg[s.offsets[i] / 4];
+        // cnss_pci_suspend_bus: clear Bus Master + Memory Space after saving config and before D3hot / PME_Turn_Off.
+        gCfg[1] = sheng_pcie_cmd_disable_word(gCfg[1]);
+        __asm__ volatile("dsb sy" ::: "memory");
         gCfg[(s.pmCap + 4) / 4] = sheng_pcie_pmcsr_word(gCfg[(s.pmCap + 4) / 4], 1);
         __asm__ volatile("dsb sy" ::: "memory");
         IOSleep(10);   // PCI_PM_D3HOT_WAIT
@@ -1313,30 +1335,50 @@ extern "C" int sheng_wifi_link_l2(int enter) {
         }
         s.stats[7] = gDbi[kPortDebug0 / 4] & 0x3fu;
         if (!l2) s.stats[3] = s.stats[3] + 1;   // PCIe r7.0 5.3.3.2.1: go on even without PME_TO_Ack
+        IODelay(1);                             // PCIe r6.0 5.3.3.2.1: >=100 ns before stopping refclk/PHY
         s.parf.va[kParfLtssm / 4] = s.parf.va[kParfLtssm / 4] & ~SHENG_PCIE_PARF_LTSSM_EN;
+        __asm__ volatile("dsb sy" ::: "memory");
         perst(s, 0);
+        IODelay(1000);                          // PERST_DELAY_US
+        Window gcc = {}, phy = {}, clkref = {};
+        if (mapWindow(gcc, kGcc, 0x80000) && mapWindow(phy, kPhy, 0x2000) && mapWindow(clkref, kTcsrClkref, 0x1000)) {
+            pcieHostTeardown(gcc.va, s.parf.va, phy.va, clkref.va);
+        }
+        release(clkref); release(phy); release(gcc);
         s.perstAt = pNow();
         s.down = true;
         s.stats[2] = s.stats[2] + 1;
-        native_wifi_logf(6, "wifi: PCIe link to L2 (ltssm %02x%s), PERST# low", s.stats[7], l2 ? "" : ", no L2 seen");
+        native_wifi_logf(6, "wifi: PCIe link to L2 (ltssm %02x%s), PERST# low, PHY/REFCLK off", s.stats[7], l2 ? "" : ", no L2 seen");
         return 0;
     }
     if (!s.down) return 0;
-    const uint64_t lowFor = pNow() - s.perstAt;
-    if (lowFor < 100) IOSleep(static_cast<unsigned>(100 - lowFor));   // qcom_ep_reset_deassert: low at least 100 ms
-    Window gcc = {}, phy = {}, atu = {};
-    if (!mapWindow(gcc, kGcc, 0x80000) || !mapWindow(phy, kPhy, 0x2000) || !mapWindow(atu, kAtu, 0x1000)) {
-        release(atu); release(phy); release(gcc);
+    Window gcc = {}, phy = {}, atu = {}, clkref = {};
+    if (!mapWindow(gcc, kGcc, 0x80000) || !mapWindow(phy, kPhy, 0x2000) ||
+        !mapWindow(atu, kAtu, 0x1000) || !mapWindow(clkref, kTcsrClkref, 0x1000)) {
+        release(clkref); release(atu); release(phy); release(gcc);
         s.stats[5] = s.stats[5] + 1;
         native_wifi_logf(3, "wifi: PCIe L2 resume map failed; Wi-Fi stays off");
         return -2;
     }
-    const bool phyReady = pcieHostReinit(gcc.va, s.parf.va, gDbi, phy.va);
+    // Re-ensure GDSCs, RCGs, clock branches, and 100 MHz REFCLK are active before host/PHY reinit (qcom_pcie_init_2_7_0 + bringUp).
+    volatile uint32_t *g = gcc.va;
+    g[kCollapse / 4] &= ~(1u << 0 | 1u << 3);
+    for (unsigned tries = 0; tries < 100 && (!(g[kGdsc / 4] & (1u << 31)) || !(g[kPhyGdsc / 4] & (1u << 31))); ++tries) IODelay(10);
+    g[kVote8 / 4] |= kVote8Bits;
+    g[kVote0 / 4] |= kVote0Bits;
+    clkref.va[0x100 / 4] |= 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    release(clkref);
+    IODelay(200);
+    unsigned polls = 0;
+    const bool phyReady = pcieHostReinit(g, s.parf.va, gDbi, phy.va, &polls);
+    const uint32_t pcsStat = phy.va[wifi_phy::kPcsStatus1 / 4];
+    const uint32_t pipeHalt = g[kBranches[4] / 4];
     release(phy); release(gcc);
     if (!phyReady) {
         release(atu);
         s.stats[5] = s.stats[5] + 1;
-        native_wifi_logf(3, "wifi: PCIe QMP PHY did not lock after L2; Wi-Fi stays off");
+        native_wifi_logf(3, "wifi: PCIe QMP PHY did not lock after L2 (pcs %x pipe %x); Wi-Fi stays off", pcsStat, pipeHalt);
         return -5;
     }
     gDbi[0x20 / 4] = sheng_pcie_mem_window_word(kMemBase, kMemSize);
@@ -1347,9 +1389,12 @@ extern "C" int sheng_wifi_link_l2(int enter) {
         gDbi[kMsiEnable0 / 4] = 0xffffffffu;
     }
     __asm__ volatile("dsb sy" ::: "memory");
+    // qcom_pcie_perst_deassert / bringUp: hold PERST# low for T_PVPERL (100 ms) AFTER QMP PHY & REFCLK are running.
+    IOSleep(SHENG_PCIE_T_PVPERL_MS);
     perst(s, 1);
-    IODelay(1000);
+    IODelay(2000);
     s.parf.va[kParfLtssm / 4] = s.parf.va[kParfLtssm / 4] | SHENG_PCIE_PARF_LTSSM_EN;
+    __asm__ volatile("dsb sy" ::: "memory");
     bool up = false;
     for (unsigned ms = 0; ms < 1000 && !up; ++ms) {
         up = sheng_pcie_link_up(gDbi[kPortDebug0 / 4], gDbi[kPortDebug1 / 4]);
@@ -1358,20 +1403,29 @@ extern "C" int sheng_wifi_link_l2(int enter) {
     if (up) pcieSetupAtu(atu.va, true);
     release(atu);
     // The endpoint answers configuration requests once its core is out of reset (a CRS until then).
-    for (unsigned ms = 0; up && ms < 100 && gCfg[0] != 0x110717cbu; ++ms) IOSleep(1);
+    for (unsigned ms = 0; up && ms < 200 && gCfg[0] != 0x110717cbu; ++ms) IOSleep(1);
     if (!up || gCfg[0] != 0x110717cbu) {
-        s.stats[7] = gDbi[kPortDebug0 / 4] & 0x3fu;
+        const uint32_t dbg0 = gDbi[kPortDebug0 / 4], dbg1 = gDbi[kPortDebug1 / 4];
+        const uint32_t dbi0 = gDbi[0], parfLt = s.parf.va[kParfLtssm / 4], perstIo = s.perst.va[1];
+        s.stats[7] = dbg0 & 0x3fu;
         s.stats[5] = s.stats[5] + 1;
-        native_wifi_logf(3, "wifi: PCIe link did not come back from L2 (ltssm %02x); Wi-Fi stays off", s.stats[7]);
+        native_wifi_logf(3, "wifi: PCIe L2 exit fail lt=%02x dbi=%x d0=%x d1=%x pl=%x ph=%x pr=%x p=%u",
+                         s.stats[7], dbi0, dbg0, dbg1, parfLt, pipeHalt, perstIo, polls);
         return -5;
+    }
+    // cnss_pci_resume_bus: bring endpoint to D0 first, then restore saved config space (with ASPM masked), then re-enable ASPM.
+    const uint32_t pmNow = gCfg[(s.pmCap + 4) / 4];
+    if ((pmNow & 3u) != 0u) {
+        gCfg[(s.pmCap + 4) / 4] = sheng_pcie_pmcsr_word(pmNow, 0);
+        __asm__ volatile("dsb sy" ::: "memory");
+        IOSleep(10);   // PCI_PM_D3HOT_WAIT
     }
     for (unsigned i = 0; i < s.count; ++i) {
         const uint32_t v = s.offsets[i] == gPcieCap + 0x10u ? (s.saved[i] & ~3u) : s.saved[i];
         gCfg[s.offsets[i] / 4] = v;
     }
-    gCfg[(s.pmCap + 4) / 4] = sheng_pcie_pmcsr_word(gCfg[(s.pmCap + 4) / 4], 0);
     __asm__ volatile("dsb sy" ::: "memory");
-    if (gAspmLock && __atomic_load_n(&gAspmEnabled, __ATOMIC_ACQUIRE) != 0u) {
+    if (s.aspmWasOn && gAspmLock) {
         IOLockLock(gAspmLock);
         (void)applyWifiAspmLocked(true);
         IOLockUnlock(gAspmLock);

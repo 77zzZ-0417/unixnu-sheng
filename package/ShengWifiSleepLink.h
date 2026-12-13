@@ -84,6 +84,10 @@ static inline uint8_t sheng_pcie_find_cap(const uint32_t cfg[64], uint8_t id)
 #define SHENG_PCIE_LTSSM_L0 0x11u
 #define SHENG_PCIE_LTSSM_L2_IDLE 0x15u
 #define SHENG_PCIE_L2_WAIT_MS 10u                 // PCIE_PME_TO_L2_TIMEOUT_US: a missing PME_TO_Ack is not fatal
+#define SHENG_PCIE_T_PVPERL_MS 100u               // PCIe r6.0 T_PVPERL: PERST# low with stable REFCLK/PHY before deassert
+
+// Clear Memory Space (bit 1) and Bus Master (bit 2) in PCI Command register (+0x04) before D3hot (cnss_pci_suspend_bus).
+static inline uint32_t sheng_pcie_cmd_disable_word(uint32_t cmd) {return cmd & ~6u;}
 
 static inline int sheng_pcie_ltssm_l2(uint32_t port_debug0) {return (port_debug0 & 0x3fu) == SHENG_PCIE_LTSSM_L2_IDLE;}
 // WifiProbe's link-up test: port debug 1 bit 4 (link up) and the LTSSM in L0.

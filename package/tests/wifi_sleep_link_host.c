@@ -103,6 +103,10 @@ static void l2_reinit_helpers(void)
     // PCI Type 1 header memory base/limit register (+0x20): [15:4] = base[31:20], [31:20] = limit[31:20].
     CHECK(sheng_pcie_mem_window_word(0x60200000u, 0x00e00000u) == 0x60f06020u);
     CHECK(SHENG_PCIE_PARF_MAP_SIZE >= 0x3000u);
+    CHECK(SHENG_PCIE_T_PVPERL_MS >= 100u);
+    // Clearing Bus Master (bit 2) and Memory Space (bit 1) before D3hot preserves status/other command bits.
+    CHECK(sheng_pcie_cmd_disable_word(0x00100007u) == 0x00100001u);
+    CHECK(sheng_pcie_cmd_disable_word(0x00100006u) == 0x00100000u);
 }
 
 int main(void)
