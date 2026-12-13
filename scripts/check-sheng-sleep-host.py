@@ -75,4 +75,11 @@ for marker in ('420ull * NSEC_PER_MSEC', 'powerHoldUntil = nowAbs + powerHoldDel
 for forbidden in ('sheng_power_should_hold_power_btn', 'SHENG_PM_BIT_SLEEP_ON_PWR_BTN', 'ShengPowerPolicy.h'):
     if forbidden in button_src:
         raise SystemExit(f'FAIL: ButtonProbe.cpp must not gate 420 ms hold on {forbidden!r}')
+psci_patch = (ROOT / 'patches/xnu-12377/sheng-psci-idle.patch').read_text()
+for marker in ('+			sheng_clean_poc(cpu_data_ptr, sizeof(cpu_data_t));',
+               '+			sheng_clean_poc(CpuDataEntries, sizeof(CpuDataEntries));',
+               '+			sheng_clean_poc(&cpu_ttep, sizeof(cpu_ttep));',
+               '+			sheng_clean_poc(&wake_abstime, sizeof(wake_abstime));'):
+    if marker not in psci_patch:
+        raise SystemExit(f'FAIL: sheng-psci-idle.patch missing sleep-hook PoC clean: {marker!r}')
 print('PASS: sheng sleep host tests')
