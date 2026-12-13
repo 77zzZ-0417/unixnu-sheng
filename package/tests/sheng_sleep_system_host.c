@@ -182,6 +182,17 @@ static void pdc_lid_only_when_closed(void)
     CHECK(!sheng_pdc_lid_arm(0, 1));
 }
 
+// The lid's PDC line is off while awake (it stormed at 184,000 interrupts a second on cd88cg); it comes on only for a sleep with bit 2
+// once it is attached.
+static void lid_line_window(void)
+{
+    CHECK(sheng_pdc_lid_window(SHENG_SLEEP_SYS_PDC_LID, 1));
+    CHECK(sheng_pdc_lid_window(SHENG_SLEEP_SYS_ALL, 1));
+    CHECK(!sheng_pdc_lid_window(SHENG_SLEEP_SYS_PDC_LID, 0));
+    CHECK(!sheng_pdc_lid_window(SHENG_SLEEP_SYS_RPMH, 1));
+    CHECK(!sheng_pdc_lid_window(0, 1));
+}
+
 static void control_values(void)
 {
     CHECK(sheng_sleep_system_valid(0));
@@ -211,6 +222,7 @@ int main(void)
     pdc_spi_mapping();
     pdc_lid_only_when_closed();
     control_values();
+    lid_line_window();
     printf("sheng sleep system host: %u checks PASS\n", checks);
     return 0;
 }

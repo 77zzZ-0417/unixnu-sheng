@@ -61,7 +61,9 @@ extern "C" int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) __attri
 extern "C" void sheng_sleep_system_prepare(int lid_closed);      // ShengSleepSystem.cpp (same board archive: no weak import, no GOT entry in __DATA)
 extern "C" void sheng_sleep_system_restore(void);                // ShengSleepSystem.cpp
 extern "C" void sheng_sleep_system_note_pdc_wake(void);          // ShengSleepSystem.cpp
-extern "C" uint32_t sheng_sleep_system_wake_spi(void);           // ShengSleepSystem.cpp
+extern "C" uint32_t sheng_sleep_system_wake_spi(void);   
+extern "C" void sheng_sleep_system_will_sleep(void);
+extern "C" void sheng_sleep_system_did_wake(void);        // ShengSleepSystem.cpp
 extern "C" {extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));}
 extern "C" {extern volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));}
 // [0] stage (1 probing, 2 registered, negatives: the step that failed), [1] sleeps, [2] lid wakes, [3] power wakes, [4] lid reads closed
@@ -180,6 +182,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
         if (sheng_display_standby_sleep_quiesce) sheng_display_standby_sleep_quiesce();
         if (sheng_battery_sleep_quiesce) sheng_battery_sleep_quiesce();
+        sheng_sleep_system_will_sleep();
         gLidClosedAtSleep = lidClosed();
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
@@ -189,6 +192,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     }
     case kIOMessageSystemWillNotSleep:
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+        sheng_sleep_system_did_wake();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         break;
@@ -197,6 +201,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         break;
     case kIOMessageSystemHasPoweredOn: {
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+        sheng_sleep_system_did_wake();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;

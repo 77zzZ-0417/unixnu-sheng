@@ -5,7 +5,10 @@
 //   voted, VideoProbe's MMCX/MXC/MM1 once it has voted) and a wake set that puts them back; both are emptied after the wait.
 // - bit 2: the lid's PDC pin (120 -> SPI 635, level high = open) is armed when the lid was closed as the sleep began, so that the lid
 //   still wakes the system after the GIC lost power. Its SPI is attached once at runtime (armcpu_spi_attach) so that ArmCpu keeps and
-//   routes it during the wait; the pin is off while awake, and the handler turns it off should it fire then.
+//   routes it during the wait. On cd88cg the line fired about 184,000 times a second awake although the pin was off (bank bit clear),
+//   which starved the system, so the line is masked at the GIC while awake: it is unmasked by the will-sleep notification for the
+//   sleep only, masked again by its handler the moment it fires awake and after the wake. [sleep sys pdc] keeps the PDC and lid
+//   readbacks taken when the pin was turned off and at the first awake interrupt, to find what holds the line.
 // - bit 4: the sleep set also drops xo.lvl (QcomDwc3 votes 3 for USB; the wake set puts 3 back).
 // Everything is looked up and mapped the first time the control is set, in thread context; nothing is allocated in prepare. State is
 // on the heap: the kernel's __DATA has little room left.
@@ -15,11 +18,14 @@
 #include <string.h>
 extern "C" {
 #include "ShengSleepSystem.h"
+#include "ShengSleep.h"
+#include "TouchBoard.h"
 }
 
 extern "C" unsigned sheng_cpufreq_mem_sleep_votes(ShengRpmhVote *out, unsigned capacity) __attribute__((weak_import));   // CpuFreqProbe
 extern "C" int sheng_video_sleep_votes(void) __attribute__((weak_import));                                               // VideoProbe
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" int armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));   // no lock: usable from the handler
 
 extern "C" {
 volatile uint32_t sheng_sleep_system_enabled;
@@ -39,8 +45,13 @@ struct SysState {
     QcomRscLayout layout;
     uint32_t xo, mmcx, mxc, mm1, mmcxLevel, mxcLevel;
     uint32_t lidSavedCfg, lidSavedBank, lidOriginalCfg;
-    bool v32, attached, lidArmed, setsWritten, ready;
+    bool v32, attached, lidArmed, setsWritten, ready, windowOpen;
+    IOMemoryMap *lidMap;
+    uintptr_t lid;      // TLMM page of GPIO 171, read only (IO bit 0: high when open)
     uint32_t stats[8];
+    // [0] PDC bank word and [1] pin 120's IRQ_i_CFG after the pin was turned off at set-up, [2] bank, [3] cfg and [4] the lid's IO at the
+    // first awake interrupt, [5] times the line was masked after firing awake.
+    uint32_t pdcDiag[6];
 };
 SysState *gSys;
 
@@ -73,11 +84,21 @@ void lidPinOff() {
     barrier();
 }
 
-// Awake the pin is off; should its line still be up (a pin left on), turn the pin off so that the level drops.
+// The line fired awake (the wait itself never takes it here: interrupts are masked there): mask it at once so that a line held up
+// cannot storm, note what the PDC and the lid read the first time, and turn the pin off.
 void lidPdcIrq(void *) {
-    if (!gSys || gSys->lidArmed) return;
-    gSys->stats[7] = gSys->stats[7] + 1;
-    lidPinOff();
+    if (armcpu_spi_mask) (void)armcpu_spi_mask(SHENG_PDC_LID_INTID, true);
+    if (!gSys) return;
+    SysState &s = *gSys;
+    s.windowOpen = false;
+    s.stats[7] = s.stats[7] + 1;
+    s.pdcDiag[5] = s.pdcDiag[5] + 1;
+    if (s.stats[7] == 1) {
+        s.pdcDiag[2] = rd(s.pdc, sheng_pdc_bank_offset(SHENG_PDC_LID_PIN));
+        s.pdcDiag[3] = rd(s.pdc, sheng_pdc_cfg_offset(SHENG_PDC_LID_PIN));
+        s.pdcDiag[4] = s.lid ? rd(s.lid, 4) : 0xffffffffu;
+    }
+    if (!s.lidArmed) lidPinOff();
 }
 
 // Thread context, the first time the control is set: the maps, the cmd-db addresses, the PDC version and the lid's SPI.
@@ -112,10 +133,14 @@ int setUp() {
     // The lid pin off before its SPI is enabled: a pin the boot loader left on with the lid open would hold the line up.
     s.lidOriginalCfg = rd(s.pdc, sheng_pdc_cfg_offset(SHENG_PDC_LID_PIN));
     lidPinOff();
+    s.pdcDiag[0] = rd(s.pdc, sheng_pdc_bank_offset(SHENG_PDC_LID_PIN));
+    s.pdcDiag[1] = rd(s.pdc, sheng_pdc_cfg_offset(SHENG_PDC_LID_PIN));
+    if (!s.lidMap) s.lidMap = mapRange(TB_TLMM_BASE + uint64_t(SHENG_SLEEP_LID_GPIO) * TB_GPIO_STRIDE, TB_GPIO_STRIDE, &s.lid);
     if (armcpu_spi_attach && sheng_pdc_spi(SHENG_PDC_LID_PIN) + 32u == SHENG_PDC_LID_INTID) {
         const IOReturn rc = static_cast<IOReturn>(armcpu_spi_attach(SHENG_PDC_LID_INTID, false, lidPdcIrq, nullptr, nullptr, nullptr));
-        s.attached = rc == kIOReturnSuccess;
-        if (!s.attached) s.stats[6] = static_cast<uint32_t>(-4);
+        s.attached = rc == kIOReturnSuccess && armcpu_spi_mask;
+        if (s.attached) (void)armcpu_spi_mask(SHENG_PDC_LID_INTID, true);   // off while awake (sheng_pdc_lid_window)
+        else s.stats[6] = static_cast<uint32_t>(-4);
     }
     s.ready = true;
     return 0;
@@ -183,6 +208,28 @@ extern "C" void sheng_sleep_system_restore(void) {
         barrier();
         s.lidArmed = false;
     }
+}
+
+// The will-sleep notification (thread context): the lid's line on for this sleep, so that ArmCpu keeps it as a wake source.
+extern "C" void sheng_sleep_system_will_sleep(void) {
+    if (!gSys || !gSys->ready) return;
+    if (!sheng_pdc_lid_window(__atomic_load_n(&sheng_sleep_system_enabled, __ATOMIC_ACQUIRE), gSys->attached)) return;
+    gSys->windowOpen = true;
+    (void)armcpu_spi_mask(SHENG_PDC_LID_INTID, false);
+}
+
+// The system is awake again (or did not sleep): the lid's line off.
+extern "C" void sheng_sleep_system_did_wake(void) {
+    if (!gSys || !gSys->attached) return;
+    gSys->windowOpen = false;
+    (void)armcpu_spi_mask(SHENG_PDC_LID_INTID, true);
+}
+
+// For BootDiagExport.c's [sleep sys pdc] row; 0 before the first set.
+extern "C" int sheng_sleep_system_pdc_diag(uint32_t out[6]) {
+    if (!gSys) return 0;
+    for (unsigned i = 0; i < 6; ++i) out[i] = gSys->pdcDiag[i];
+    return 1;
 }
 
 // ShengSleep.cpp's should_wake took the lid's PDC line.

@@ -7,7 +7,8 @@
 //   the wake set puts back what was voted when the sleep began. Written into TCS 3..4 (sleep) and 5..6 (wake) of DRV2 before the wait,
 //   emptied after it (sm8550.dtsi apps_rsc: qcom,tcs-config ACTIVE 3, SLEEP 2, WAKE 2, CONTROL 0; TCS 0..2 stay with the drivers).
 // - SHENG_SLEEP_SYS_PDC_LID: the lid (TLMM GPIO 171) through PDC pin 120 to SPI 635, level high (open), armed only when the lid was
-//   closed as the sleep began. The power key's SPMI line is PDC pin 1 already (SPI 481).
+//   closed as the sleep began. The power key's SPMI line is PDC pin 1 already (SPI 481). The SPI is masked while awake (see
+//   sheng_pdc_lid_window).
 // - SHENG_SLEEP_SYS_XO: the sleep set also drops QcomDwc3's xo.lvl vote (3) to 0; only with SHENG_SLEEP_SYS_RPMH.
 // Values from ianchb/sm8550-mainline @ 42f3b40c: rpmh-rsc.c, rpmh.c, bcm-voter.c, include/soc/qcom/tcs.h, qcom-pdc.c,
 // pinctrl-sm8550.c, sm8550.dtsi. Pure C, host-tested by tests/sheng_sleep_system_host.c.
@@ -153,6 +154,14 @@ static inline uint32_t sheng_pdc_bank_word(uint32_t bank, uint32_t pin, int enab
 static inline int sheng_pdc_lid_arm(uint32_t control, int closed_when_sleep_began)
 {
     return (control & SHENG_SLEEP_SYS_PDC_LID) && closed_when_sleep_began;
+}
+
+// The lid's PDC line (SPI 635) is masked at the GIC while awake: on cd88cg it fired about 184,000 times a second awake although the
+// PDC pin was off, so it is unmasked only for a sleep (the will-sleep notification), and only when bit 2 is set and it is attached.
+// It is masked again at once if it fires awake, and after the wake.
+static inline int sheng_pdc_lid_window(uint32_t control, int attached)
+{
+    return (control & SHENG_SLEEP_SYS_PDC_LID) && attached;
 }
 
 #ifdef __cplusplus

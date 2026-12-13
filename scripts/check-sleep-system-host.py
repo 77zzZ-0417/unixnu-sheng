@@ -63,4 +63,27 @@ for name, needle in (('CpuFreqProbe.cpp', 'sheng_cpufreq_mem_sleep_votes'), ('Vi
 builder = (ROOT / 'scripts/build-gop-legacy-display-27.py').read_text()
 if "'ShengSleepSystem.cpp'" not in builder or "'ShengSleepSystem.h'" not in builder:
     fail('build-gop-legacy-display-27.py does not build ShengSleepSystem.cpp')
+# The lid's PDC line must never storm while awake (cd88cg: 184,000 interrupts a second): masked once attached, unmasked only for a
+# sleep, masked again by the handler the moment it fires awake and after the wake.
+attach_at = system_src.index('armcpu_spi_attach(SHENG_PDC_LID_INTID')
+if 'armcpu_spi_mask(SHENG_PDC_LID_INTID, true)' not in system_src[attach_at:system_src.index('s.ready = true;', attach_at)]:
+    fail('the lid line must be masked right after it is attached')
+irq = system_src[system_src.index('void lidPdcIrq('):]
+irq = irq[:irq.index('\n}\n')]
+if 'armcpu_spi_mask(SHENG_PDC_LID_INTID, true)' not in irq:
+    fail('the lid line handler must mask the line when it fires awake')
+for marker in ('extern "C" void sheng_sleep_system_will_sleep', 'extern "C" void sheng_sleep_system_did_wake',
+               'extern "C" int sheng_sleep_system_pdc_diag', 'sheng_pdc_lid_window'):
+    if marker not in system_src:
+        fail(f'ShengSleepSystem.cpp missing {marker!r}')
+will = sleep_src[sleep_src.index('case kIOMessageSystemWillSleep:'):sleep_src.index('case kIOMessageSystemWillNotSleep:')]
+if 'sheng_sleep_system_will_sleep()' not in will:
+    fail('the will-sleep notification must open the lid line window')
+for case in ('case kIOMessageSystemWillNotSleep:', 'case kIOMessageSystemHasPoweredOn:'):
+    body = sleep_src[sleep_src.index(case):]
+    body = body[:body.index('break;')]
+    if 'sheng_sleep_system_did_wake()' not in body:
+        fail(f'{case} must close the lid line window')
+if '[sleep sys pdc]' not in export_src or 'sheng_sleep_system_pdc_diag' not in export_src:
+    fail('BootDiagExport.c must report the lid line readbacks ([sleep sys pdc])')
 print('sleep system wiring: PASS')

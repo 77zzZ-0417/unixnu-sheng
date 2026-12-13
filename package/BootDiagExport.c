@@ -725,6 +725,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 
 extern int sheng_sleep_system_control(int set, int value) __attribute__((weak_import));
 extern int sheng_sleep_system_stats(uint32_t out[8]) __attribute__((weak_import));
+extern int sheng_sleep_system_pdc_diag(uint32_t out[6]) __attribute__((weak_import));
 static int unixnu_sleep_system SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   if (!&sheng_sleep_system_control) return ENOTSUP;
@@ -1511,6 +1512,12 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       static const char f_ssy[] BL_DC_STR =
         "[sleep sys] en=%d sets=%u cleared=%u votes=%u pdc=0x%x lid_armed=%u lid_wakes=%u err=%d awake_irq=%u\n";
       DD_PUT(f_ssy, sheng_sleep_system_control(0, 0), sy[0], sy[1], sy[2], sy[3], sy[4], sy[5], (int32_t)sy[6], sy[7]);
+    }
+    uint32_t pd[6];
+    if (&sheng_sleep_system_pdc_diag && sheng_sleep_system_pdc_diag(pd)) {
+      static const char f_spd[] BL_DC_STR =
+        "[sleep sys pdc] off_bank=0x%x off_cfg=0x%x irq_bank=0x%x irq_cfg=0x%x irq_lid_io=0x%x masked=%u\n";
+      DD_PUT(f_spd, pd[0], pd[1], pd[2], pd[3], pd[4], pd[5]);
     }
   }
   if (&sheng_panel_power_stats && &sheng_panel_power_control) {
