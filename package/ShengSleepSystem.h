@@ -3,13 +3,15 @@
 // (kern.unixnu_sleep_psci) asks PSCI for a power state; for the system-level one (0x4100c344, kalama.dtsi cluster-e3) to let the SoC's
 // rails and XO go, the application processor's RSC must hold sleep and wake sets for the votes it keeps while awake, and the wake
 // sources that the GIC can no longer see must reach the always-on PDC. Bits of the control:
-// - SHENG_SLEEP_SYS_RPMH: the sleep set drops the apps votes (DDR/LLCC BCMs from CpuFreqProbe, MMCX/MXC/MM1 from VideoProbe) to 0,
-//   the wake set puts back what was voted when the sleep began. Written into TCS 3..4 (sleep) and 5..6 (wake) of DRV2 before the wait,
-//   emptied after it (sm8550.dtsi apps_rsc: qcom,tcs-config ACTIVE 3, SLEEP 2, WAKE 2, CONTROL 0; TCS 0..2 stay with the drivers).
+// - SHENG_SLEEP_SYS_RPMH: the sleep set drops the apps memory votes (DDR/LLCC BCMs from CpuFreqProbe) to 0, the wake set puts
+//   back what was voted when the sleep began. Written into TCS 3..4 (sleep) and 5..6 (wake) of DRV2 before the wait, emptied after
+//   it (sm8550.dtsi apps_rsc: qcom,tcs-config ACTIVE 3, SLEEP 2, WAKE 2, CONTROL 0; TCS 0..2 stay with the drivers).
 // - SHENG_SLEEP_SYS_PDC_LID: the lid (TLMM GPIO 171) through PDC pin 120 to SPI 635, level high (open), armed only when the lid was
 //   closed as the sleep began. The power key's SPMI line is PDC pin 1 already (SPI 481). The SPI is masked while awake (see
 //   sheng_pdc_lid_window).
 // - SHENG_SLEEP_SYS_XO: the sleep set also drops QcomDwc3's xo.lvl vote (3) to 0; only with SHENG_SLEEP_SYS_RPMH.
+// - SHENG_SLEEP_SYS_MMCX: the sleep set also drops VideoProbe's mxc.lvl/mmcx.lvl/MM1 votes; only with SHENG_SLEEP_SYS_RPMH.
+//   Kept separate from SHENG_SLEEP_SYS_RPMH because DISP_CC_MDSS_CORE_GDSC shares MMCX while disp-standby=3 keeps MDSS powered.
 // Values from ianchb/sm8550-mainline @ 42f3b40c: rpmh-rsc.c, rpmh.c, bcm-voter.c, include/soc/qcom/tcs.h, qcom-pdc.c,
 // pinctrl-sm8550.c, sm8550.dtsi. Pure C, host-tested by tests/sheng_sleep_system_host.c.
 #ifndef SHENG_SLEEP_SYSTEM_H
@@ -23,12 +25,18 @@ extern "C" {
 #define SHENG_SLEEP_SYS_RPMH 1u
 #define SHENG_SLEEP_SYS_PDC_LID 2u
 #define SHENG_SLEEP_SYS_XO 4u
-#define SHENG_SLEEP_SYS_ALL 7u
+#define SHENG_SLEEP_SYS_MMCX 8u
+#define SHENG_SLEEP_SYS_ALL 15u
 
 static inline int sheng_sleep_system_valid(int value)
 {
     if (value < 0 || (unsigned)value > SHENG_SLEEP_SYS_ALL) return 0;
-    return !((unsigned)value & SHENG_SLEEP_SYS_XO) || ((unsigned)value & SHENG_SLEEP_SYS_RPMH);
+    return !((unsigned)value & (SHENG_SLEEP_SYS_XO | SHENG_SLEEP_SYS_MMCX)) || ((unsigned)value & SHENG_SLEEP_SYS_RPMH);
+}
+
+static inline int sheng_sleep_system_want_mmcx(uint32_t control)
+{
+    return (control & SHENG_SLEEP_SYS_RPMH) && (control & SHENG_SLEEP_SYS_MMCX);
 }
 
 // ---- RPMh sleep and wake sets ----

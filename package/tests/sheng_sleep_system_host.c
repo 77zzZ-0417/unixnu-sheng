@@ -197,11 +197,20 @@ static void control_values(void)
 {
     CHECK(sheng_sleep_system_valid(0));
     CHECK(sheng_sleep_system_valid(SHENG_SLEEP_SYS_ALL));
-    CHECK(!sheng_sleep_system_valid(8));
+    CHECK(!sheng_sleep_system_valid(16));
     CHECK(!sheng_sleep_system_valid(-1));
-    // xo only means something inside the RPMh sets
+    // xo and mmcx only mean something inside the RPMh sets
     CHECK(!sheng_sleep_system_valid(SHENG_SLEEP_SYS_XO));
+    CHECK(!sheng_sleep_system_valid(SHENG_SLEEP_SYS_MMCX));
+    CHECK(!sheng_sleep_system_valid(SHENG_SLEEP_SYS_XO | SHENG_SLEEP_SYS_MMCX));
     CHECK(sheng_sleep_system_valid(SHENG_SLEEP_SYS_XO | SHENG_SLEEP_SYS_RPMH));
+    CHECK(sheng_sleep_system_valid(SHENG_SLEEP_SYS_MMCX | SHENG_SLEEP_SYS_RPMH));
+    CHECK(sheng_sleep_system_valid(SHENG_SLEEP_SYS_RPMH | SHENG_SLEEP_SYS_PDC_LID | SHENG_SLEEP_SYS_MMCX));
+    CHECK(!sheng_sleep_system_want_mmcx(0));
+    CHECK(!sheng_sleep_system_want_mmcx(SHENG_SLEEP_SYS_RPMH | SHENG_SLEEP_SYS_PDC_LID));
+    CHECK(!sheng_sleep_system_want_mmcx(SHENG_SLEEP_SYS_MMCX));
+    CHECK(sheng_sleep_system_want_mmcx(SHENG_SLEEP_SYS_RPMH | SHENG_SLEEP_SYS_MMCX));
+    CHECK(sheng_sleep_system_want_mmcx(SHENG_SLEEP_SYS_ALL));
 }
 
 int main(void)

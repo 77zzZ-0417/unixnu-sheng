@@ -29,7 +29,8 @@ def fail(message):
 system_src = (PACKAGE / 'ShengSleepSystem.cpp').read_text()
 for marker in ('ShengSleepSystem.h', 'sheng_sleep_rpmh_plan', 'sheng_sleep_rpmh_clear', 'sheng_pdc_cfg_word', 'sheng_pdc_lid_arm',
                'armcpu_spi_attach', 'SHENG_PDC_LID_INTID', 'sheng_sleep_system_prepare', 'sheng_sleep_system_restore',
-               'sheng_sleep_system_control', 'sheng_cpufreq_mem_sleep_votes', 'sheng_video_sleep_votes', 'xo.lvl'):
+               'sheng_sleep_system_control', 'sheng_sleep_system_want_mmcx', 'sheng_cpufreq_mem_sleep_votes',
+               'sheng_video_sleep_votes', 'xo.lvl'):
     if marker not in system_src:
         fail(f'ShengSleepSystem.cpp missing {marker!r}')
 # Default off: nothing is armed unless the control was set.

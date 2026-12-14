@@ -151,7 +151,8 @@ unsigned gatherVotes(ShengRpmhVote *v, uint32_t control) {
     SysState &s = *gSys;
     unsigned n = sheng_cpufreq_mem_sleep_votes ? sheng_cpufreq_mem_sleep_votes(v, SHENG_SLEEP_VOTES_MAX) : 0;
     if (n > SHENG_SLEEP_VOTES_MAX) n = 0;
-    if (sheng_video_sleep_votes && sheng_video_sleep_votes() && n + 3 <= SHENG_SLEEP_VOTES_MAX && s.mmcx && s.mxc && s.mm1) {
+    if (sheng_sleep_system_want_mmcx(control) && sheng_video_sleep_votes && sheng_video_sleep_votes() &&
+        n + 3 <= SHENG_SLEEP_VOTES_MAX && s.mmcx && s.mxc && s.mm1) {
         v[n++] = {s.mxc, s.mxcLevel, 0, 0, 0};
         v[n++] = {s.mmcx, s.mmcxLevel, 0, 0, 0};
         v[n++] = {s.mm1, 0, 1, 1, 0xff};   // bcm_mm1 enable mask (VideoProbe: BCM_TCS_CMD(1, 1, 0, 1))
