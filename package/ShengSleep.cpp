@@ -58,6 +58,10 @@ extern "C" void boot_reset_watchdog_ping(void) __attribute__((weak_import));   /
 extern "C" int boot_reset_watchdog_sleep_suspend(void) __attribute__((weak_import));   // BootReset.c
 extern "C" void boot_reset_watchdog_sleep_resume(void) __attribute__((weak_import));   // BootReset.c
 extern "C" int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) __attribute__((weak_import));   // ArmCpu
+extern "C" int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));          // ArmCpu
+extern "C" int sheng_panel_power_control(int set, int value);      // ShengPanelPower.cpp (same archive)
+extern "C" volatile uint32_t sheng_wifi_sleep_off_enabled;         // WifiNet.cpp (same archive)
+extern "C" int sheng_default_dpu_layers(void) { return 3; }        // NativeLegacyDisplay.cpp (verified 2-layer DPU cursor)
 extern "C" void sheng_sleep_system_prepare(int lid_closed);      // ShengSleepSystem.cpp (same board archive: no weak import, no GOT entry in __DATA)
 extern "C" void sheng_sleep_system_restore(void);                // ShengSleepSystem.cpp
 extern "C" void sheng_sleep_system_note_pdc_wake(void);          // ShengSleepSystem.cpp
@@ -232,6 +236,16 @@ void sleepThread(void *, wait_result_t) {
     sheng_sleep_stats[5] = rc;
     if (rc) {sheng_sleep_stats[0] = -3; IOLog("sheng sleep: ArmCpu refused the wake sources (%d)\n", rc); return;}
     if (armcpu_sleep_register_deep) (void)armcpu_sleep_register_deep(tickSuspend, tickResume);
+    // Apply hardware-verified sheng sleep defaults (each independently overridable via boot-arg or runtime sysctl).
+    uint32_t psciArg = 0;
+    if (!PE_parse_boot_argn("platform-sleep-psci", &psciArg, sizeof psciArg) && armcpu_sleep_psci_control)
+        (void)armcpu_sleep_psci_control(1, 0x41000044u);
+    uint32_t wifiSleep = 2u;
+    if (!PE_parse_boot_argn("wifi-sleep-off", &wifiSleep, sizeof wifiSleep)) wifiSleep = 2u;
+    if (wifiSleep <= 3u) __atomic_store_n(&sheng_wifi_sleep_off_enabled, wifiSleep, __ATOMIC_RELEASE);
+    uint32_t biasSleep = 1u;
+    if (!PE_parse_boot_argn("panel-bias-sleep", &biasSleep, sizeof biasSleep)) biasSleep = 1u;
+    if (biasSleep <= 2u) (void)sheng_panel_power_control(1, static_cast<int>(biasSleep));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     IONotifier *notifier = nullptr;
     for (unsigned tries = 0; tries <= 240 && !notifier; ++tries) {
