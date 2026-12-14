@@ -283,10 +283,22 @@ ramdisk_max_bytes = 199229440
 # but immediately executes `orr w3, w22, w8, lsl #12` with w8 = CADeviceIsVirtualized(). That sets bit 0x1000
 # (in 0xb000), forcing can_use_gpu = 0 in IOMFBDisplay::copy_surface() and failing every cloned frame with
 # "failed to copy main layer" (freezing the tablet screen). Replace with `mov w3, w22` so Metal GPU cloning runs.
+#
+# Apps.app / Spotlight Apps list (ATXAppDirectoryClient / duetexpertd): for the same unmerged VFS volume-group
+# reason as appstoreagent above, LaunchServices reports user-installed apps under "/System/Volumes/Data/Applications/..."
+# and "/System/Volumes/Data/Users/.../Applications/..." (and Safari under lowercase "/System/Volumes/preboot/...").
+# AppPredictionClient's __50+[ATXAppDisplayIdentifiers supportsAppWithRecord:]_block_invoke_2 (26C5035r,
+# dyld_shared_cache_arm64e.11 file offset 0x7389ac4, vm 0x1af789ac4) calls `URLByStandardizingPath` (0x1b017d5f0),
+# which preserves the raw "/System/Volumes/Data/..." and "/System/Volumes/preboot/..." prefixes and fails the
+# NSSearchPathForDirectoriesInDomains(NSApplicationDirectory) prefix check, dropping every user-installed app and
+# Safari from the Apps list while Spotlight metadata search still finds them. Redirect that 4-byte `bl` to the same
+# subcache's `objc_msgSend$URLByResolvingSymlinksInPath` stub (0x1b003e8b0), which resolves firmlinks and mount
+# canonical casing via F_GETPATH to "/Applications/...", "/Users/.../Applications/...", and "/System/Volumes/Preboot/...".
 "text_fixups" = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
   "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
   "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
+  "dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294",
 ]
 
 ["os_overrides"."macos-27.3-26C5035r"."payload"."install"]
