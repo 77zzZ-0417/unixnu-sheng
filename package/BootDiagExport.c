@@ -738,7 +738,7 @@ static int unixnu_sleep_system SYSCTL_HANDLER_ARGS {
   return rc == -2 ? EINVAL : rc == -1 ? ENOMEM : rc ? ENODEV : 0;
 }
 static const char d_sleep_system[] BDE_DC =
-    "System-level sleep: 1=RPMh sleep/wake sets, 2=lid PDC wake pin, 4=also drop xo.lvl (with 1), 8=also drop mmcx/mxc/MM1 (with 1); 0=off";
+    "System-level sleep: 1=RPMh sets (+mxc), 2=lid PDC, 4=also drop xo.lvl, 8=also drop mmcx.lvl, 16=also drop MM1 (4/8/16 need 1); 0=off";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_system, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_system, "I", d_sleep_system);
 extern int sheng_panel_power_control(int set, int value) __attribute__((weak_import));

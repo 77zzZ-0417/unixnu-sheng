@@ -29,8 +29,8 @@ def fail(message):
 system_src = (PACKAGE / 'ShengSleepSystem.cpp').read_text()
 for marker in ('ShengSleepSystem.h', 'sheng_sleep_rpmh_plan', 'sheng_sleep_rpmh_clear', 'sheng_pdc_cfg_word', 'sheng_pdc_lid_arm',
                'armcpu_spi_attach', 'SHENG_PDC_LID_INTID', 'sheng_sleep_system_prepare', 'sheng_sleep_system_restore',
-               'sheng_sleep_system_control', 'sheng_sleep_system_want_mmcx', 'sheng_cpufreq_mem_sleep_votes',
-               'sheng_video_sleep_votes', 'xo.lvl'):
+               'sheng_sleep_system_control', 'sheng_sleep_system_want_mmcx', 'sheng_sleep_system_want_mm1',
+               'sheng_cpufreq_mem_sleep_votes', 'sheng_video_sleep_votes', 'xo.lvl'):
     if marker not in system_src:
         fail(f'ShengSleepSystem.cpp missing {marker!r}')
 # Default off: nothing is armed unless the control was set.
@@ -87,4 +87,9 @@ for case in ('case kIOMessageSystemWillNotSleep:', 'case kIOMessageSystemHasPowe
         fail(f'{case} must close the lid line window')
 if '[sleep sys pdc]' not in export_src or 'sheng_sleep_system_pdc_diag' not in export_src:
     fail('BootDiagExport.c must report the lid line readbacks ([sleep sys pdc])')
+gather = system_src[system_src.index('unsigned gatherVotes('):system_src.index('}  // namespace')]
+if gather.index('s.mxcLevel') > gather.index('sheng_sleep_system_want_mmcx(control)'):
+    fail('mxc.lvl must stay inside SHENG_SLEEP_SYS_RPMH (before the mmcx gate)')
+if 'sheng_sleep_system_want_mm1(control) && s.mm1' not in gather:
+    fail('MM1 must be gated by sheng_sleep_system_want_mm1(control)')
 print('sleep system wiring: PASS')

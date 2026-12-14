@@ -2,7 +2,7 @@
 // System-level platform sleep (ShengSleepSystem.h; HANDOFF TODO-3.1, second stage). kern.unixnu_sleep_system (default 0) selects what
 // ShengSleep.cpp's prepare and restore do around ArmCpu's wait, on the boot core with interrupts masked and the other cores off:
 // - bit 1: the apps RSC (DRV2) gets a sleep set that drops the apps votes the drivers hold (CpuFreqProbe's DDR/LLCC BCMs once it has
-//   voted, VideoProbe's MMCX/MXC/MM1 once it has voted) and a wake set that puts them back; both are emptied after the wait.
+//   voted, plus VideoProbe's coupled mxc.lvl once it has voted) and a wake set that puts them back; both are emptied after the wait.
 // - bit 2: the lid's PDC pin (120 -> SPI 635, level high = open) is armed when the lid was closed as the sleep began, so that the lid
 //   still wakes the system after the GIC lost power. Its SPI is attached once at runtime (armcpu_spi_attach) so that ArmCpu keeps and
 //   routes it during the wait. On cd88cg the line fired about 184,000 times a second awake although the pin was off (bank bit clear),
@@ -10,6 +10,8 @@
 //   sleep only, masked again by its handler the moment it fires awake and after the wake. [sleep sys pdc] keeps the PDC and lid
 //   readbacks taken when the pin was turned off and at the first awake interrupt, to find what holds the line.
 // - bit 4: the sleep set also drops xo.lvl (QcomDwc3 votes 3 for USB; the wake set puts 3 back).
+// - bit 8: the sleep set also drops VideoProbe's mmcx.lvl vote (separate from bit 1 because MDSS_CORE_GDSC shares MMCX).
+// - bit 16: the sleep set also drops VideoProbe's MM1 (bcm_mm1) vote.
 // Everything is looked up and mapped the first time the control is set, in thread context; nothing is allocated in prepare. State is
 // on the heap: the kernel's __DATA has little room left.
 #include <IOKit/IOLib.h>
@@ -146,16 +148,18 @@ int setUp() {
     return 0;
 }
 
-// The apps votes held now, in the order the sets take them: the BCMs grouped by VCD as CpuFreqProbe sends them, then VideoProbe's.
+// The apps votes held now, in the order the sets take them: the BCMs grouped by VCD as CpuFreqProbe sends them, then VideoProbe's
+// (mxc.lvl always with RPMh; mmcx.lvl gated by bit 8; MM1 gated by bit 16), then optional xo.lvl.
 unsigned gatherVotes(ShengRpmhVote *v, uint32_t control) {
     SysState &s = *gSys;
     unsigned n = sheng_cpufreq_mem_sleep_votes ? sheng_cpufreq_mem_sleep_votes(v, SHENG_SLEEP_VOTES_MAX) : 0;
     if (n > SHENG_SLEEP_VOTES_MAX) n = 0;
-    if (sheng_sleep_system_want_mmcx(control) && sheng_video_sleep_votes && sheng_video_sleep_votes() &&
-        n + 3 <= SHENG_SLEEP_VOTES_MAX && s.mmcx && s.mxc && s.mm1) {
-        v[n++] = {s.mxc, s.mxcLevel, 0, 0, 0};
-        v[n++] = {s.mmcx, s.mmcxLevel, 0, 0, 0};
-        v[n++] = {s.mm1, 0, 1, 1, 0xff};   // bcm_mm1 enable mask (VideoProbe: BCM_TCS_CMD(1, 1, 0, 1))
+    if (sheng_video_sleep_votes && sheng_video_sleep_votes()) {
+        if (s.mxc && n < SHENG_SLEEP_VOTES_MAX) v[n++] = {s.mxc, s.mxcLevel, 0, 0, 0};
+        if (sheng_sleep_system_want_mmcx(control) && s.mmcx && n < SHENG_SLEEP_VOTES_MAX)
+            v[n++] = {s.mmcx, s.mmcxLevel, 0, 0, 0};
+        if (sheng_sleep_system_want_mm1(control) && s.mm1 && n < SHENG_SLEEP_VOTES_MAX)
+            v[n++] = {s.mm1, 0, 1, 1, 0xff};   // bcm_mm1 enable mask (VideoProbe: BCM_TCS_CMD(1, 1, 0, 1))
     }
     if ((control & SHENG_SLEEP_SYS_XO) && s.xo && n < SHENG_SLEEP_VOTES_MAX) v[n++] = {s.xo, kXoOn, 0, 0, 0};
     return n;

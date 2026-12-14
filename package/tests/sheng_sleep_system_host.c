@@ -195,22 +195,63 @@ static void lid_line_window(void)
 
 static void control_values(void)
 {
+    CHECK(SHENG_SLEEP_SYS_ALL == 31u);
     CHECK(sheng_sleep_system_valid(0));
     CHECK(sheng_sleep_system_valid(SHENG_SLEEP_SYS_ALL));
-    CHECK(!sheng_sleep_system_valid(16));
+    CHECK(!sheng_sleep_system_valid(32));
     CHECK(!sheng_sleep_system_valid(-1));
-    // xo and mmcx only mean something inside the RPMh sets
+    // xo, mmcx, and mm1 only mean something inside the RPMh sets
     CHECK(!sheng_sleep_system_valid(SHENG_SLEEP_SYS_XO));
     CHECK(!sheng_sleep_system_valid(SHENG_SLEEP_SYS_MMCX));
+    CHECK(!sheng_sleep_system_valid(SHENG_SLEEP_SYS_MM1));
     CHECK(!sheng_sleep_system_valid(SHENG_SLEEP_SYS_XO | SHENG_SLEEP_SYS_MMCX));
+    CHECK(!sheng_sleep_system_valid(SHENG_SLEEP_SYS_MMCX | SHENG_SLEEP_SYS_MM1));
     CHECK(sheng_sleep_system_valid(SHENG_SLEEP_SYS_XO | SHENG_SLEEP_SYS_RPMH));
     CHECK(sheng_sleep_system_valid(SHENG_SLEEP_SYS_MMCX | SHENG_SLEEP_SYS_RPMH));
+    CHECK(sheng_sleep_system_valid(SHENG_SLEEP_SYS_MM1 | SHENG_SLEEP_SYS_RPMH));
     CHECK(sheng_sleep_system_valid(SHENG_SLEEP_SYS_RPMH | SHENG_SLEEP_SYS_PDC_LID | SHENG_SLEEP_SYS_MMCX));
+    CHECK(sheng_sleep_system_valid(SHENG_SLEEP_SYS_RPMH | SHENG_SLEEP_SYS_PDC_LID | SHENG_SLEEP_SYS_MM1));
+    CHECK(sheng_sleep_system_valid(SHENG_SLEEP_SYS_RPMH | SHENG_SLEEP_SYS_PDC_LID | SHENG_SLEEP_SYS_MMCX | SHENG_SLEEP_SYS_MM1));
     CHECK(!sheng_sleep_system_want_mmcx(0));
     CHECK(!sheng_sleep_system_want_mmcx(SHENG_SLEEP_SYS_RPMH | SHENG_SLEEP_SYS_PDC_LID));
     CHECK(!sheng_sleep_system_want_mmcx(SHENG_SLEEP_SYS_MMCX));
+    CHECK(!sheng_sleep_system_want_mmcx(SHENG_SLEEP_SYS_RPMH | SHENG_SLEEP_SYS_MM1));
     CHECK(sheng_sleep_system_want_mmcx(SHENG_SLEEP_SYS_RPMH | SHENG_SLEEP_SYS_MMCX));
     CHECK(sheng_sleep_system_want_mmcx(SHENG_SLEEP_SYS_ALL));
+    CHECK(!sheng_sleep_system_want_mm1(0));
+    CHECK(!sheng_sleep_system_want_mm1(SHENG_SLEEP_SYS_RPMH | SHENG_SLEEP_SYS_PDC_LID));
+    CHECK(!sheng_sleep_system_want_mm1(SHENG_SLEEP_SYS_MM1));
+    CHECK(!sheng_sleep_system_want_mm1(SHENG_SLEEP_SYS_RPMH | SHENG_SLEEP_SYS_MMCX));
+    CHECK(sheng_sleep_system_want_mm1(SHENG_SLEEP_SYS_RPMH | SHENG_SLEEP_SYS_MM1));
+    CHECK(sheng_sleep_system_want_mm1(SHENG_SLEEP_SYS_ALL));
+}
+
+// Verify realistic sheng vote layouts: 4 votes (SH0/MC0/ACV + mxc.lvl -> fits in 1 TCS), 5 votes (+ MM1 -> spills cleanly to TCS 4/6
+// without cutting a VCD run because index 3 is mxc ARC), and 6 votes (+ mmcx.lvl + MM1 -> cd88cg4 baseline).
+static void sheng_rail_split_plans(const QcomRscLayout *l)
+{
+    const ShengRpmhVote v4[4] = {
+        {0x50000, 10, 10, 1, 0}, {0x50004, 20, 20, 1, 1}, {0x50008, 0, 8, 1, 2}, {0x30020, 7, 0, 0, 0}};
+    const ShengRpmhVote v5[5] = {
+        {0x50000, 10, 10, 1, 0}, {0x50004, 20, 20, 1, 1}, {0x50008, 0, 8, 1, 2}, {0x30020, 7, 0, 0, 0}, {0x50010, 0, 1, 1, 0xff}};
+    const ShengRpmhVote v6[6] = {
+        {0x50000, 10, 10, 1, 0}, {0x50004, 20, 20, 1, 1}, {0x50008, 0, 8, 1, 2},
+        {0x30020, 7, 0, 0, 0}, {0x30030, 8, 0, 0, 0}, {0x50010, 0, 1, 1, 0xff}};
+    QcomRpmhWrite w[96];
+    const unsigned n4 = sheng_sleep_rpmh_plan(l, v4, 4, w, 96);
+    CHECK(n4 != 0);
+    CHECK(find(w, n4, l->tcs_stride * 3 + l->cmd_enable)->value == 0xfu);
+    CHECK(find(w, n4, l->tcs_stride * 4 + l->cmd_enable)->value == 0u);
+    const unsigned n5 = sheng_sleep_rpmh_plan(l, v5, 5, w, 96);
+    CHECK(n5 != 0);
+    CHECK(find(w, n5, l->tcs_stride * 3 + l->cmd_enable)->value == 0xfu);
+    CHECK(find(w, n5, l->tcs_stride * 4 + l->cmd_enable)->value == 1u);
+    CHECK(find(w, n5, l->tcs_stride * 4 + l->cmd_addr)->value == 0x50010u);
+    CHECK(find(w, n5, l->tcs_stride * 6 + l->cmd_data)->value == ((1u << 30) | (1u << 29) | 1u));
+    const unsigned n6 = sheng_sleep_rpmh_plan(l, v6, 6, w, 96);
+    CHECK(n6 != 0);
+    CHECK(find(w, n6, l->tcs_stride * 4 + l->cmd_enable)->value == 3u);
+    CHECK(find(w, n6, l->tcs_stride * 6 + l->cmd_data)->value == 8u);
 }
 
 int main(void)
@@ -225,6 +266,7 @@ int main(void)
         plan_splits_tcs(layouts[i]);
         plan_rejects(layouts[i]);
         clear_all_sets(layouts[i]);
+        sheng_rail_split_plans(layouts[i]);
     }
     bcm_commit_last_of_vcd();
     pdc_words();
