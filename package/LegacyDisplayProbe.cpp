@@ -156,11 +156,16 @@ static void recordRejectedSwap(unsigned reason,const void *request,const void *s
     for(unsigned i=0;i<3;++i){uint32_t a=0,b=0;memcpy(&a,bytes+layout[2]+4*i,4);memcpy(&b,bytes+layout[3]+4*i,4);
         native_legacy_rej_state[i]=a;native_legacy_rej_options[i]=b;}
     uint32_t w=0,h=0;memcpy(&w,bytes+layout[4],4);memcpy(&h,bytes+layout[4]+4,4);native_legacy_rej_size[0]=w;native_legacy_rej_size[1]=h;
+    unsigned rectLayer=0;
+    if(!surfaces[0]) {
+        for(unsigned i=1;i<4;++i) if(surfaces[i]) {rectLayer=i;break;}
+    }
     const unsigned rectOffsets[2]={layout[0],layout[1]};
-    for(unsigned r=0;r<2;++r){uint32_t rect[4]={};memcpy(rect,bytes+rectOffsets[r],sizeof(rect));
+    for(unsigned r=0;r<2;++r){uint32_t rect[4]={};memcpy(rect,bytes+rectOffsets[r]+16*rectLayer,sizeof(rect));
         for(unsigned i=0;i<4;++i)native_legacy_rej_rects[r][i]=rect[i];}
+    const void *namedSurface=surface?surface:reinterpret_cast<const void *>(static_cast<uintptr_t>(surfaces[rectLayer]));
     char name[32]={};
-    if(surface){const OSObject *object=reinterpret_cast<const OSObject *>(surface);
+    if(namedSurface){const OSObject *object=reinterpret_cast<const OSObject *>(namedSurface);
         const OSMetaClass *meta=object->getMetaClass();const char *cls=meta?meta->getClassName():nullptr;
         if(cls)strlcpy(name,cls,sizeof(name));}
     memcpy(native_legacy_rej_class,name,sizeof(name));
