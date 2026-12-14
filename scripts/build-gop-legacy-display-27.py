@@ -153,23 +153,42 @@ public:
   const OriginalLegacySwapRequest *next=nullptr;
   memcpy(&next,reinterpret_cast<const unsigned char *>(request)+kRequestNext,sizeof(next));return next;
  }}
- // Tail queue: head {D['head']}, tail pointer {D['tail']}, each request's next {R['next']} and previous-link {R['prev']}; the head moves
+ // Tail queue: head {D['head']}, tail pointer {D['tail']}, each request's next {R['next']} and previous-link {R['prev']};
+ // unlink request (whether at head or pushed behind an urgent cursor swap prepended via TAILQ_INSERT_HEAD) and move it
  // to the current-swap slot {D['current']} for the original completion body.
  bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {{
   auto self=reinterpret_cast<unsigned char *>(this);
   auto bytes=reinterpret_cast<const unsigned char *>(request);
-  const void *current=nullptr,*head=nullptr,*tail=nullptr,*next=nullptr,*previous=nullptr;
+  const void *current=nullptr,*head=nullptr,*tail=nullptr,*next=nullptr;
+  void *previous=nullptr;
   memcpy(&current,self+{D['current']},8);memcpy(&head,self+{D['head']},8);memcpy(&tail,self+{D['tail']},8);
-  if(!request || current || head!=request)return false;
+  if(!request || current || !head)return false;
+  const unsigned char *cursor=static_cast<const unsigned char *>(head);
+  unsigned steps=0;
+  bool found=false;
+  while(cursor && steps<64) {{
+   if(cursor==bytes) {{found=true;break;}}
+   const void *nxt=nullptr;memcpy(&nxt,cursor+{R['next']},8);
+   cursor=static_cast<const unsigned char *>(nxt);
+   ++steps;
+  }}
+  if(!found)return false;
   memcpy(&next,bytes+{R['next']},8);memcpy(&previous,bytes+{R['prev']},8);
-  if(previous!=self+{D['head']})return false;
+  if(!previous)return false;
+  const void *prevTarget=nullptr;
+  memcpy(&prevTarget,previous,8);
+  if(prevTarget!=request)return false;
   if(next) {{
-   const void *link=self+{D['head']};
-   memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+{R['prev']},&link,8);
-  }} else if(tail!=bytes+{R['next']})return false;
+   const void *nextPrev=nullptr;
+   memcpy(&nextPrev,static_cast<const unsigned char *>(next)+{R['prev']},8);
+   if(nextPrev!=bytes+{R['next']})return false;
+   memcpy(const_cast<unsigned char *>(static_cast<const unsigned char *>(next))+{R['prev']},&previous,8);
+  }} else {{
+   if(tail!=bytes+{R['next']})return false;
+   memcpy(self+{D['tail']},&previous,8);
+  }}
+  memcpy(previous,&next,8);
   memcpy(self+{D['current']},&request,8);
-  if(next) {{memcpy(self+{D['head']},&next,8);}}
-  else {{const void *empty=nullptr,*emptyTail=self+{D['head']};memcpy(self+{D['head']},&empty,8);memcpy(self+{D['tail']},&emptyTail,8);}}
   return true;
  }}
  void free() override;
