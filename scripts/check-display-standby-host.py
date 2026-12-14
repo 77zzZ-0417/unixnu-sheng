@@ -84,6 +84,16 @@ for idx in ret_positions:
 if 'dfpsDsiCleanupFailed' not in standby_src:
     raise SystemExit('FAIL: ShengDisplayStandby.cpp missing dfpsDsiCleanupFailed guard for stalled req=3 cleanup')
 
+# notify(true) must arm gStandbyWaitNeeded immediately so a flip calling wait_awake() during the 500 ms debounce
+# cancels wantOff instead of letting the worker blank an actively flipping display.
+notify_start = standby_src.index('extern "C" void sheng_display_standby_notify(')
+notify_end = standby_src.index('extern "C" void sheng_display_standby_wait_awake(', notify_start)
+notify_body = standby_src[notify_start:notify_end]
+if '__atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);' not in notify_body:
+    raise SystemExit('FAIL: sheng_display_standby_notify(true) must arm gStandbyWaitNeeded during debounce')
+if '__atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);' not in notify_body:
+    raise SystemExit('FAIL: sheng_display_standby_notify(false) must clear gStandbyWaitNeeded when awake')
+
 # Verify BootDiagExport.c, LegacyDisplayProbe.cpp, ShengSleep.cpp, TouchProbe.cpp, and builder wiring.
 export_src = (PACKAGE / 'BootDiagExport.c').read_text()
 for marker in ('unixnu_panel_off_park', 'sheng_cpufreq_panel_off_park_control',
