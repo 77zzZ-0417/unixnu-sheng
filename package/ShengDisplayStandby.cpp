@@ -33,6 +33,7 @@ int sheng_panel_power_wanted(int system_sleep);
 int sheng_panel_power_is_off(void);
 int sheng_panel_power_off(void);
 int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes), void *ctx);
+extern volatile uint32_t sheng_system_sleeping;                    // ShengSleep.cpp (same board archive)
 }
 
 static inline void cleanDmaLine(const void *va) {
@@ -643,7 +644,7 @@ void restoreDsiVideoRegs(StandbyState *st) {
     }
 }
 // Executes Stage 1C (and Stage 1D if gateClocks) sleep entry without holding st->lock across sleeps.
-bool executeEnterStandby(StandbyState *st, bool gateClocks) {
+bool executeEnterStandby(StandbyState *st, bool gateClocks, bool forSystemSleep) {
     if (!captureBaselineIfNeeded(st)) {
         st->audit.last_err = -20;
         return false;
@@ -706,8 +707,9 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks) {
     dsiSwReset(st, 1u);
 
     // 4b. kern.unixnu_panel_bias_sleep (TODO-3.3): the panel's bias off now that it sleeps and nothing scans out to it
-    //     (ShengPanelPower.cpp; the wake brings it up from cold).
-    if (sheng_panel_power_wanted(st->inSystemSleep ? 1 : 0)) (void)sheng_panel_power_off();
+    //     (ShengPanelPower.cpp; the wake brings it up from cold). Use forSystemSleep captured under st->lock so a
+    //     transient lockscreen frame calling standbyWaitAwakeSlow() during WillSleep cannot silently clear bias-cut.
+    if (sheng_panel_power_wanted(forSystemSleep ? 1 : 0)) (void)sheng_panel_power_off();
 
     // 5. Stage 1D (disp-standby=3): gate active DISP_CC branch clocks (never AHB / MDSS_GDSC).
     if (gateClocks) {
@@ -817,9 +819,12 @@ void standbyWorkerThread(void *arg, wait_result_t) {
     for (;;) {
         IOLockLock(st->lock);
         uint32_t action = SHENG_DISP_ACTION_NONE;
+        bool actionForSystemSleep = false;
         uint64_t sleepDeadline = 0;
 
         for (;;) {
+            const bool sysSleeping = st->inSystemSleep ||
+                __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
             const bool targetSleep = st->wantOff || st->inSystemSleep;
             const struct sheng_disp_standby_decision d = sheng_disp_standby_plan(
                 st->mode, st->state, st->wantOff ? 1 : 0, st->inSystemSleep ? 1 : 0, st->audit.consec_timeouts);
@@ -827,7 +832,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             if (d.action == SHENG_DISP_ACTION_ENTER_SOFT || d.action == SHENG_DISP_ACTION_ENTER_CLKGATE) {
                 // Honor 500 ms debounce on screen-off (skip debounce on urgent system WillSleep).
                 const uint64_t now = mach_absolute_time();
-                if (!st->inSystemSleep && targetSleep && st->offRequestedAt != 0 &&
+                if (!sysSleeping && targetSleep && st->offRequestedAt != 0 &&
                     now < st->offRequestedAt + debounceAbs) {
                     sleepDeadline = st->offRequestedAt + debounceAbs;
                     assert_wait_deadline(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT, sleepDeadline);
@@ -838,6 +843,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                 }
                 st->state = d.next_state;
                 __atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);
+                actionForSystemSleep = sysSleeping;
                 action = d.action;
                 break;
             }
@@ -919,7 +925,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
         IOLockUnlock(st->lock);
 
         if (action == SHENG_DISP_ACTION_ENTER_SOFT || action == SHENG_DISP_ACTION_ENTER_CLKGATE) {
-            const bool ok = executeEnterStandby(st, action == SHENG_DISP_ACTION_ENTER_CLKGATE);
+            const bool ok = executeEnterStandby(st, action == SHENG_DISP_ACTION_ENTER_CLKGATE, actionForSystemSleep);
             IOLockLock(st->lock);
             if (ok) {
                 st->state = SHENG_DISP_STATE_ASLEEP;
