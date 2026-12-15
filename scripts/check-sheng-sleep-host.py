@@ -65,9 +65,12 @@ hooks = ['sheng_audio_sleep_quiesce', 'sheng_bt_sleep_quiesce', 'sheng_gpu_sleep
 positions = [sleep_src.find(h + '()') for h in hooks]
 if any(p < 0 for p in positions) or positions != sorted(positions):
     raise SystemExit(f'FAIL: ShengSleep.cpp quiesce hook order invalid: {dict(zip(hooks, positions))}')
-for marker in ('sheng_power_policy_probe', 'sheng_power_lid_sleep_cfg', 'SHENG_PM_BIT_WAKE_ON_CLAMSHELL'):
+for marker in ('sheng_power_policy_probe', 'sheng_power_lid_sleep_cfg', 'SHENG_PM_BIT_WAKE_ON_CLAMSHELL',
+               'armcpu_sleep_psci_control(1, 0x40000004u)'):
     if marker not in sleep_src:
         raise SystemExit(f'FAIL: ShengSleep.cpp lacks {marker!r}')
+if 'armcpu_sleep_psci_control(1, 0x41000044u)' in sleep_src:
+    raise SystemExit('FAIL: ShengSleep.cpp must not default to cluster 0x41000044u (resets to fastboot on wake)')
 button_src = (PACKAGE / 'ButtonProbe.cpp').read_text()
 for marker in ('420ull * NSEC_PER_MSEC', 'powerHoldUntil = nowAbs + powerHoldDelta;'):
     if marker not in button_src:

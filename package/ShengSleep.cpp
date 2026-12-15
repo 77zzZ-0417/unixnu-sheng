@@ -237,9 +237,10 @@ void sleepThread(void *, wait_result_t) {
     if (rc) {sheng_sleep_stats[0] = -3; IOLog("sheng sleep: ArmCpu refused the wake sources (%d)\n", rc); return;}
     if (armcpu_sleep_register_deep) (void)armcpu_sleep_register_deep(tickSuspend, tickResume);
     // Apply hardware-verified sheng sleep defaults (each independently overridable via boot-arg or runtime sysctl).
+    // Default to core-level PSCI power-down 0x40000004 (cluster collapse 0x41000044 resets to fastboot on lid wake).
     uint32_t psciArg = 0;
     if (!PE_parse_boot_argn("platform-sleep-psci", &psciArg, sizeof psciArg) && armcpu_sleep_psci_control)
-        (void)armcpu_sleep_psci_control(1, 0x41000044u);
+        (void)armcpu_sleep_psci_control(1, 0x40000004u);
     uint32_t wifiSleep = 2u;
     if (!PE_parse_boot_argn("wifi-sleep-off", &wifiSleep, sizeof wifiSleep)) wifiSleep = 2u;
     if (wifiSleep <= 3u) __atomic_store_n(&sheng_wifi_sleep_off_enabled, wifiSleep, __ATOMIC_RELEASE);
