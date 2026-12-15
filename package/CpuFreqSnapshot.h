@@ -183,7 +183,7 @@ static inline uint32_t sheng_mem_bcm_want_tier_ex(
  * after every submit. Compositing is "desktop" when no sustained render workload is running
  * (render_framing, see ThermalPolicy.h), no HID boost is live, the GPU is under 40% busy and no
  * CPU is at 70% or more; games, touch/trackpad interaction and heavy UI keep the B1 behaviour. */
-#define SHENG_CPUFREQ_BRIGHT_SAVE_MAX 2u
+#define SHENG_CPUFREQ_BRIGHT_SAVE_MAX 3u
 static inline int sheng_cpufreq_desktop_compose(
     uint32_t bright_save,
     int framing,
@@ -274,6 +274,52 @@ static inline int sheng_desktop_compose_step(
         st->enter_ns = 0u;
     }
     return st->active;
+}
+
+/* Burst filter (bright_save=3, on top of 2). A window is 8 to 32 ms and the governor takes the busiest CPU of a domain in it, so on a
+ * still bright desktop any of eight ~95 % idle CPUs running for 10 ms reads as a saturated domain: d1 jumps to its highest level, holds
+ * it 64 ms, and L3 and DDR lose their quiet state, again and again. The filter reports each CPU's average over
+ * SHENG_BURST_TAU_NS instead while nothing else asks for speed, and never more than the window's own share, so it can only lower a vote.
+ * A CPU that stays heavy for SHENG_BURST_SUSTAIN_NS passes through unfiltered: lasting work still gets the highest level. */
+#define SHENG_BURST_TAU_NS 128000000ull
+#define SHENG_BURST_SUSTAIN_NS 64000000ull
+#define SHENG_BURST_HEAVY_PM 700u
+typedef struct {
+    uint32_t avg_x16;
+    uint32_t heavy_ns;
+} sheng_burst_filter_state;
+static inline int sheng_burst_filter_active(
+    uint32_t bright_save,
+    uint32_t panel_off,
+    uint32_t power_mode,
+    int boost,
+    int framing,
+    int has_gpu_render,
+    uint32_t gpu_busy_pm)
+{
+    return (bright_save >= 3u && !panel_off && power_mode == SHENG_CPUFREQ_PM_AUTO && !boost && !framing &&
+            !has_gpu_render && gpu_busy_pm < 50u) ? 1 : 0;
+}
+static inline uint32_t sheng_burst_filter_step(sheng_burst_filter_state *st, uint32_t busy_pm, uint64_t dt_ns, int on)
+{
+    if (!st) return busy_pm;
+    if (busy_pm < SHENG_BURST_HEAVY_PM) {
+        st->heavy_ns = 0u;
+    } else if (st->heavy_ns < SHENG_BURST_SUSTAIN_NS) {
+        st->heavy_ns = dt_ns >= SHENG_BURST_SUSTAIN_NS - st->heavy_ns ? (uint32_t)SHENG_BURST_SUSTAIN_NS : st->heavy_ns + (uint32_t)dt_ns;
+    }
+    if (!on || st->heavy_ns >= SHENG_BURST_SUSTAIN_NS) {
+        st->avg_x16 = busy_pm * 16u;
+        return busy_pm;
+    }
+    if (dt_ns >= SHENG_BURST_TAU_NS) {
+        st->avg_x16 = busy_pm * 16u;
+    } else {
+        const int64_t avg = (int64_t)st->avg_x16;
+        st->avg_x16 = (uint32_t)(avg + ((int64_t)busy_pm * 16 - avg) * (int64_t)dt_ns / (int64_t)SHENG_BURST_TAU_NS);
+    }
+    const uint32_t avg_pm = st->avg_x16 / 16u;
+    return avg_pm < busy_pm ? avg_pm : busy_pm;
 }
 
 /* Wave B2 DDR vote: desktop compositing takes the B1 desktop debounce path with a tier-1 floor
@@ -508,6 +554,25 @@ static inline unsigned sheng_cpufreq_l3_target_index_b2(
     }
     return sheng_cpufreq_l3_target_index_ex(l3_count, l3_mode, max_busy_pm, framing, boost,
                                             gpu_busy_pm, idle_l3_save, idle_quiet);
+}
+
+/* L3 target while the burst filter is on (bright_save=3): the quiet choice as before, but a burst that ends the quiet state costs half or
+ * two thirds of the table, as for desktop compositing, not the top level. Load that passes the filter (>= 70 %) gets the top. */
+static inline unsigned sheng_cpufreq_l3_target_index_b3(
+    unsigned l3_count,
+    uint8_t l3_mode,
+    uint32_t max_busy_pm,
+    int framing,
+    int boost,
+    uint32_t gpu_busy_pm,
+    int idle_l3_save,
+    int idle_quiet,
+    int desktop_compose,
+    int burst_filter)
+{
+    const int half = desktop_compose || (burst_filter && idle_l3_save && !idle_quiet && max_busy_pm < SHENG_BURST_HEAVY_PM);
+    return sheng_cpufreq_l3_target_index_b2(l3_count, l3_mode, max_busy_pm, framing, boost, gpu_busy_pm,
+                                            idle_l3_save, idle_quiet, half ? 1 : 0);
 }
 
 typedef struct {

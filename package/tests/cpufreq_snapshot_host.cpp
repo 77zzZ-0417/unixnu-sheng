@@ -33,6 +33,10 @@ static std::mutex gSleepMutex;
 static std::condition_variable gSleepCv;
 static std::vector<std::array<uint32_t, 8>> gBusySchedule;
 static std::function<void(size_t)> gOnSleepStep;
+// A load in continuous time, for tests whose windows must follow the governor's own poll interval: fills each CPU's busy time
+// (ns) in [startNs, startNs + dtNs). Replaces gBusySchedule until gBusyModelEndNs.
+static std::function<void(uint64_t, uint64_t, std::array<uint64_t, 8> &)> gBusyModel;
+static uint64_t gBusyModelEndNs;
 static size_t gSleepCalls, gSleepPermits;
 static bool gSleepGated, gSleepWaiting;
 
@@ -318,6 +322,15 @@ extern "C" uint64_t sheng_cpu_idle_mach(int cpu) { return gIdle[static_cast<unsi
 static size_t gDelayCalls;
 extern "C" void IODelay(unsigned us) { (void)us; ++gDelayCalls; }
 extern "C" void IOSleep(unsigned ms) {
+    if (gBusyModel) {
+        const uint64_t startNs = nsForRaw(gAbsTime.load(std::memory_order_relaxed)), dtNs = static_cast<uint64_t>(ms) * 1000000;
+        if (startNs >= gBusyModelEndNs) throw StopSampler{};
+        std::array<uint64_t, 8> busyNs{};
+        gBusyModel(startNs, dtNs, busyNs);
+        gAbsTime.fetch_add(rawForNs(dtNs), std::memory_order_relaxed);
+        for (unsigned c = 0; c < 8; ++c) gIdle[c].fetch_add(rawForNs(dtNs - busyNs[c]), std::memory_order_relaxed);
+        return;
+    }
     std::array<uint32_t, 8> busy{};
     size_t step;
     if (gSleepGated) {
@@ -2798,7 +2811,8 @@ static int brightSavePolicyTest() {
     CHECK(sheng_cpufreq_bright_save_control(1, 0) == 0 && sheng_cpufreq_bright_save_control(0, 0) == 0);
     CHECK(sheng_cpufreq_bright_save_control(1, 1) == 0 && sheng_cpufreq_bright_save_control(0, 0) == 1);
     CHECK(sheng_cpufreq_bright_save_control(1, 2) == 0 && sheng_cpufreq_bright_save_control(0, 0) == 2);
-    CHECK(sheng_cpufreq_bright_save_control(1, 3) == -2 && sheng_cpufreq_bright_save_control(1, -1) == -2);
+    CHECK(sheng_cpufreq_bright_save_control(1, 3) == 0 && sheng_cpufreq_bright_save_control(0, 0) == 3);
+    CHECK(sheng_cpufreq_bright_save_control(1, 4) == -2 && sheng_cpufreq_bright_save_control(1, -1) == -2);
     CHECK(sheng_cpufreq_bright_save_control(1, 1) == 0);
     gMode = 0;
     return 0;
@@ -2899,6 +2913,210 @@ static int desktopComposeSaveTest() {
     return 0;
 }
 
+// What the governor does with a mostly idle bright desktop whose CPUs run in short bursts. Bursts arrive at random times; each is a
+// fixed amount of work, `burstNs` long at the domain's highest level, so a lower vote makes it take longer. `busyPm` is each CPU's
+// average busy share at the highest level.
+static constexpr unsigned kD1Top = 13, kL3Top = 10;
+static const unsigned kBurstD0L[] = {16, 40, 64, 72, 80, 105};
+static const unsigned kBurstD1L[] = {26, 37, 48, 59, 73, 85, 97, 107, 114, 121, 128, 135, 141, 146};   // 499.2 ... 1401.6 ... 2803.2 MHz
+static const unsigned kBurstD2L[] = {31, 44, 78, 89, 102, 116, 134, 145, 154};                         // 595.2 ... 1708.8 ... 2956.8 MHz
+static const unsigned kBurstL3L[] = {16, 24, 31, 38, 46, 54, 62, 70, 78, 86, 94};                      // 307.2 ... 1804.8 MHz
+static void setupBurstDevice() {
+    cleanup();
+    initWindows();
+    const auto lut = [](unsigned w, const unsigned *rows, unsigned n, unsigned state) {
+        for (unsigned i = 0; i < n; ++i) gWindows[w][0x100 / 4 + i] = lutRow(rows[i]);
+        gWindows[w][0x100 / 4 + n] = lutRow(rows[n - 1]);
+        gWindows[w][0x20 / 4] = state;
+    };
+    lut(0, kBurstD0L, 6, 40);
+    lut(1, kBurstD1L, 14, 146);
+    lut(2, kBurstD2L, 9, 154);
+    lut(3, kBurstL3L, 11, 94);
+    configure(4);
+    std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
+    sheng_gpu_busy_pm = 0u;
+    gHostGpuRenderActive.store(false, std::memory_order_relaxed);
+    gHostPrimeRole.store(0u, std::memory_order_relaxed);
+    gIncrementSubmitOnSleep = false;
+    sheng_cpufreq_probe();
+}
+static void runBusyModel(uint64_t endNs, std::function<void(uint64_t, uint64_t, std::array<uint64_t, 8> &)> model) {
+    gBusyModelEndNs = endNs;
+    gBusyModel = std::move(model);
+    try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
+    gBusyModel = nullptr;
+}
+static void finishBurstDevice() {
+    sheng_gpu_busy_pm = 450u;
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    gHostPrimeRole.store(3u, std::memory_order_relaxed);
+    cleanup();
+}
+struct GovernorShare { double d1Mhz, d1Top, l3Mhz, l3Top, latencyMs; std::array<double, 8> cpuPm; std::string text; };
+static GovernorShare runBursty(const std::array<uint32_t, 8> &busyPm, uint64_t burstNs, uint32_t brightSave, uint64_t seconds) {
+    setupBurstDevice();
+    __atomic_store_n(&sheng_bright_save, brightSave, __ATOMIC_RELEASE);
+    const uint64_t t0 = nsForRaw(gAbsTime.load()), warm = t0 + 2000000000ull, end = warm + seconds * 1000000000ull;
+    struct Burst { uint64_t at; double work; };   // work: ns at the highest level
+    std::array<std::vector<Burst>, 8> bursts;
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    for (unsigned c = 0; c < 8; ++c) {
+        if (!busyPm[c]) continue;
+        const uint64_t period = burstNs * 1000 / busyPm[c];
+        for (uint64_t t = t0; t < end + 1000000000ull;) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            t += rng % (2 * period + 1);   // uniform in 0 .. 2 x the mean period
+            bursts[c].push_back({t, static_cast<double>(burstNs)});
+        }
+    }
+    std::array<size_t, 8> at{};
+    GovernorShare out{};
+    double measured = 0, latencyNs = 0;
+    uint64_t finished = 0;
+    runBusyModel(end, [&](uint64_t start, uint64_t dt, std::array<uint64_t, 8> &busyNs) {
+        const unsigned d1 = std::min(gWindows[1][0x320 / 4], kD1Top);
+        const double speed[3] = {kBurstD0L[std::min(gWindows[0][0x320 / 4], 5u)] / 105.0, kBurstD1L[d1] / 146.0,
+                                 kBurstD2L[std::min(gWindows[2][0x320 / 4], 8u)] / 154.0};
+        for (unsigned c = 0; c < 8; ++c) {
+            const double f = speed[kCpuDomain[c]];
+            double now = static_cast<double>(start);
+            const double stop = static_cast<double>(start + dt);
+            while (at[c] < bursts[c].size() && bursts[c][at[c]].at < start + dt) {
+                Burst &b = bursts[c][at[c]];
+                now = std::max(now, static_cast<double>(b.at));
+                const double take = std::min(b.work / f, stop - now);
+                busyNs[c] += static_cast<uint64_t>(take);
+                now += take;
+                b.work -= take * f;
+                if (b.work > 1.0) break;
+                if (start >= warm && c >= 3) { latencyNs += now - static_cast<double>(b.at); ++finished; }
+                ++at[c];
+            }
+            busyNs[c] = std::min(busyNs[c], dt);
+        }
+        if (start < warm) return;
+        measured += dt;
+        out.d1Mhz += kBurstD1L[d1] * 19.2 * dt;
+        out.d1Top += d1 >= kD1Top ? dt : 0;
+        const unsigned l3 = std::min(gWindows[3][0x90 / 4], kL3Top);
+        out.l3Mhz += kBurstL3L[l3] * 19.2 * dt;
+        out.l3Top += l3 >= kL3Top ? dt : 0;
+        for (unsigned c = 0; c < 8; ++c) out.cpuPm[c] += busyNs[c];
+    });
+    out.d1Mhz /= measured; out.d1Top /= measured; out.l3Mhz /= measured; out.l3Top /= measured;
+    out.latencyMs = finished ? latencyNs / finished / 1e6 : 0;
+    for (double &v : out.cpuPm) v = v * 1000 / measured;
+    out.text = snapshot();
+    finishBurstDevice();
+    return out;
+}
+// Runs an idle desktop for 1 s, then CPU 3 at 100 %, and returns how long (ms) the d1 vote takes to reach the highest level.
+static double rampMs(uint32_t brightSave, const std::function<void(uint64_t)> &perWindow = nullptr) {
+    setupBurstDevice();
+    __atomic_store_n(&sheng_bright_save, brightSave, __ATOMIC_RELEASE);
+    const uint64_t t0 = nsForRaw(gAbsTime.load()), load = t0 + 1003000000ull;   // not on a window boundary
+    uint64_t top = 0;
+    runBusyModel(load + 1000000000ull, [&](uint64_t start, uint64_t dt, std::array<uint64_t, 8> &busyNs) {
+        if (perWindow) perWindow(start - t0);
+        if (!top && start > load && gWindows[1][0x320 / 4] >= kD1Top) top = start;
+        if (start + dt > load) busyNs[3] = start + dt - std::max(start, load);
+    });
+    finishBurstDevice();
+    return top ? (top - load) / 1e6 : 1e9;
+}
+static int idleBurstTest() {
+    // Work that gives the mean busy shares measured on a still bright desktop with bright_save=1 (2026-12-15): cpu0-2 1.4 to 1.9 % at
+    // 787 MHz, cpu3-6 4.5 to 6.7 %, cpu7 3.4 %.
+    const std::array<uint32_t, 8> idle = {7, 7, 7, 42, 42, 42, 42, 28};
+    if (std::getenv("CPUFREQ_BURST_TABLE"))
+        for (uint32_t mode : {1u, 2u, 3u})
+            for (uint64_t us : {1000u, 2000u, 5000u, 10000u, 16000u, 25000u, 40000u}) {
+                const GovernorShare g = runBursty(idle, us * 1000ull, mode, 60);
+                std::printf("bright_save=%u burst=%4.1f ms: cpu0/3/7 busy %4.1f/%4.1f/%4.1f%% | d1 mean %4.0f MHz top %4.1f%% | L3 mean %4.0f MHz top %5.1f%% | burst done after %5.1f ms\n",
+                            mode, us / 1000.0, g.cpuPm[0] / 10, g.cpuPm[3] / 10, g.cpuPm[7] / 10, g.d1Mhz, g.d1Top * 100, g.l3Mhz, g.l3Top * 100, g.latencyMs);
+            }
+
+    // 1. One window decides in modes 1 and 2: cores that are ~95 % idle keep L3 at the top and d1 there for a large part of the time.
+    for (uint32_t mode : {1u, 2u}) {
+        const GovernorShare g = runBursty(idle, 16000000ull, mode, 30);
+        CHECK(g.cpuPm[3] < 120 && g.l3Top > 0.9 && g.d1Top > 0.3);
+    }
+    // 2. bright_save=3 averages short bursts: the same work leaves L3 and d1 off the top.
+    for (uint64_t ms : {5u, 10u, 16u, 25u}) {
+        const GovernorShare old = runBursty(idle, ms * 1000000ull, 2u, 30), g = runBursty(idle, ms * 1000000ull, 3u, 30);
+        CHECK(g.d1Top < 0.1 && g.l3Top < 0.1);
+        CHECK(g.d1Mhz < old.d1Mhz);
+        CHECK(g.latencyMs < 3.0 * old.latencyMs);   // and a burst still finishes: not stretched without bound at the lowest level
+    }
+    // 3. Load that lasts is not held back for long: the top level within 100 ms, and at once (as in mode 2) with input or frames.
+    CHECK(rampMs(2u) < 50.0);
+    CHECK(rampMs(3u) < 100.0);
+    const auto touch = [](uint64_t ns) { native_hid_input_events[6] = static_cast<uint32_t>(ns / 50000000ull); };
+    const auto same = [](double a, double b) { return a < 50.0 && a - b < 0.01 && b - a < 0.01; };   // ns to ticks rounds
+    CHECK(same(rampMs(3u, touch), rampMs(2u, touch)));
+    const auto frames = [](uint64_t ns) { gAdrenoSubmitExtra = static_cast<uint32_t>(ns / 8000000ull); };
+    CHECK(same(rampMs(3u, frames), rampMs(2u, frames)));
+    native_hid_input_events[6] = 0;
+    gAdrenoSubmitExtra = 0;
+
+    // An E core burst does not stay at 307 MHz either: the 768 MHz floor, which a still desktop drops, is back with it.
+    setupBurstDevice();
+    __atomic_store_n(&sheng_bright_save, 3u, __ATOMIC_RELEASE);
+    const uint64_t t0 = nsForRaw(gAbsTime.load()), burst = t0 + 1000000000ull;
+    unsigned before = 99, during = 99;
+    runBusyModel(burst + 60000000ull, [&](uint64_t start, uint64_t dt, std::array<uint64_t, 8> &busyNs) {
+        if (start + dt <= burst) before = gWindows[0][0x320 / 4];
+        else { busyNs[1] = start + dt - std::max(start, burst); during = gWindows[0][0x320 / 4]; }
+    });
+    finishBurstDevice();
+    CHECK(kBurstD0L[before] * 19200u == 307200u && kBurstD0L[during] * 19200u >= 768000u);
+
+    // 4. The filter alone: it never reports more than the window did, a burst under 64 ms stays an average, a longer one passes
+    //    through, and switching it off restarts it from the window.
+    sheng_burst_filter_state f = {};
+    const uint64_t w = 16000000ull;
+    CHECK(sheng_burst_filter_step(&f, 1000u, w, 0) == 1000u);
+    f = {};
+    CHECK(sheng_burst_filter_step(&f, 0u, w, 1) == 0u);
+    uint32_t seen = 0;
+    for (int i = 0; i < 3; ++i) { seen = sheng_burst_filter_step(&f, 1000u, w, 1); CHECK(seen < 500u); }   // 48 ms
+    CHECK(sheng_burst_filter_step(&f, 1000u, w, 1) == 1000u);                                             // 64 ms
+    CHECK(sheng_burst_filter_step(&f, 0u, w, 1) == 0u);
+    f = {};
+    for (int i = 0; i < 200; ++i) { seen = sheng_burst_filter_step(&f, 400u, w, 1); CHECK(seen <= 400u); }
+    CHECK(seen >= 390u);   // a steady 40 % is reported as it is
+    CHECK(sheng_burst_filter_step(nullptr, 300u, w, 1) == 300u);
+    CHECK(sheng_burst_filter_active(3u, 0u, SHENG_CPUFREQ_PM_AUTO, 0, 0, 0, 0u) == 1);
+    CHECK(sheng_burst_filter_active(2u, 0u, SHENG_CPUFREQ_PM_AUTO, 0, 0, 0, 0u) == 0);
+    CHECK(sheng_burst_filter_active(3u, 1u, SHENG_CPUFREQ_PM_AUTO, 0, 0, 0, 0u) == 0);
+    CHECK(sheng_burst_filter_active(3u, 0u, SHENG_PM_HIGH_POWER, 0, 0, 0, 0u) == 0);
+    CHECK(sheng_burst_filter_active(3u, 0u, SHENG_CPUFREQ_PM_AUTO, 1, 0, 0, 0u) == 0);
+    CHECK(sheng_burst_filter_active(3u, 0u, SHENG_CPUFREQ_PM_AUTO, 0, 1, 0, 0u) == 0);
+    CHECK(sheng_burst_filter_active(3u, 0u, SHENG_CPUFREQ_PM_AUTO, 0, 0, 1, 0u) == 0);
+    CHECK(sheng_burst_filter_active(3u, 0u, SHENG_CPUFREQ_PM_AUTO, 0, 0, 0, 50u) == 0);
+
+    const unsigned n = 11u, top3 = n - 1u;
+    CHECK(sheng_cpufreq_l3_target_index_b3(n, SHENG_CPUFREQ_L3_MAX, 100u, 0, 0, 0u, 1, 1, 0, 1) == 0u);
+    CHECK(sheng_cpufreq_l3_target_index_b3(n, SHENG_CPUFREQ_L3_MAX, 100u, 0, 0, 0u, 1, 0, 0, 1) == top3 / 2u);
+    CHECK(sheng_cpufreq_l3_target_index_b3(n, SHENG_CPUFREQ_L3_MAX, 699u, 0, 0, 0u, 1, 0, 0, 1) == (top3 * 2u) / 3u);
+    CHECK(sheng_cpufreq_l3_target_index_b3(n, SHENG_CPUFREQ_L3_MAX, 700u, 0, 0, 0u, 1, 0, 0, 1) == top3);
+    CHECK(sheng_cpufreq_l3_target_index_b3(n, SHENG_CPUFREQ_L3_MAX, 100u, 0, 0, 0u, 0, 0, 0, 1) == top3);   // cpufreq-idle-l3-save=0
+    CHECK(sheng_cpufreq_l3_target_index_b3(n, SHENG_CPUFREQ_L3_MAX, 100u, 0, 0, 0u, 1, 0, 0, 0) == top3);   // filter off: as before
+
+    // 5. The 10 s means in the snapshot agree with the load whatever moment it is read at (a single window does not: reading it takes
+    //    a process that runs on these cores).
+    const GovernorShare g = runBursty(idle, 16000000ull, 2u, 30);
+    const std::string mean = lineFor(g.text, "gov10s ");
+    unsigned mhz[3], top[3], cpu[8];
+    CHECK(std::sscanf(mean.c_str(), "gov10s mhz=%u/%u/%u top_pct=%u/%u/%u cpu_mean_pm=%u,%u,%u,%u,%u,%u,%u,%u", &mhz[0], &mhz[1], &mhz[2],
+                      &top[0], &top[1], &top[2], &cpu[0], &cpu[1], &cpu[2], &cpu[3], &cpu[4], &cpu[5], &cpu[6], &cpu[7]) == 14);
+    for (unsigned c = 3; c <= 6; ++c) CHECK(cpu[c] > 20 && cpu[c] < 150);
+    CHECK(mhz[1] > 1401 && mhz[1] < 2804 && top[1] > 20 && top[1] < 100);
+    CHECK(g.text.size() + 200 < SHENG_CPUFREQ_SNAPSHOT_TEXT);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string scenario(argv[1]);
@@ -2929,6 +3147,7 @@ int main(int argc, char **argv) {
     else if (scenario == "bright-save-policy") result = brightSavePolicyTest();
     else if (scenario == "desktop-compose-save") result = desktopComposeSaveTest();
     else if (scenario == "desktop-state") result = desktopStateTest();
+    else if (scenario == "idle-burst") result = idleBurstTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;

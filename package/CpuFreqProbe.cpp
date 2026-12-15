@@ -58,6 +58,10 @@ char native_cpufreq_row[120];
 volatile uint32_t native_cpufreq_stage;
 // Mode 4, per domain over the last 10 s: level changes, mean MHz, mean busy % of the busiest CPU
 volatile uint32_t native_cpufreq_gov[9];
+// Mode 4, over the same 10 s: per domain the share of the time (%) voted at the highest level, per CPU its mean busy share (per mille).
+// One window says little about a quiet machine: reading it takes a process that runs on these CPUs.
+static uint8_t gMeanTopPct[3];
+static uint16_t gMeanCpuPm[8];
 // Mode 4: touch boosts started since boot
 volatile uint32_t native_cpufreq_boosts;
 // Mode 4: frame floors started, governor windows spent in one
@@ -954,6 +958,8 @@ void governorThread(void *, wait_result_t) {
     bool haveSubmit = false;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
     uint32_t changes[3] = {};
+    uint64_t topNs[3] = {}, cpuBusyNs[kCpus] = {};
+    sheng_burst_filter_state burstSt[kCpus] = {};
     uint32_t full[3] = {}, late[3] = {};
     uint64_t fullVote[3] = {}, fullState[3] = {};   // sums of MHz over the windows counted in full
     bool active = false, wasSleeping = false;
@@ -1071,8 +1077,15 @@ void governorThread(void *, wait_result_t) {
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         const bool boost = policy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && t < boostEnd;
         active = framing || boost;
-        uint64_t busy[3] = {};   // per mille of the busiest CPU
+        uint64_t busy[3] = {};      // per mille of the busiest CPU, burst-filtered under bright_save=3: what the votes are made from
+        uint64_t rawBusy[3] = {};   // the same over this window only
         uint32_t cpuBusy[kCpus] = {};
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(dt, &ns);
+        const int burstFilter = sheng_burst_filter_active(
+            __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE), panelOff ? 1u : 0u, powerMode, boost ? 1 : 0, framing ? 1 : 0,
+            (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render()) ? 1 : 0,
+            (&sheng_gpu_busy_pm != nullptr) ? __atomic_load_n(&sheng_gpu_busy_pm, __ATOMIC_RELAXED) : 0u);
         uint32_t maxBusyPm = 0;
         uint32_t sumBusyPm = 0;
         for (unsigned c = 0; c < kCpus; ++c) {
@@ -1081,12 +1094,13 @@ void governorThread(void *, wait_result_t) {
             const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
             const int d = kCpuDomain[c];
             cpuBusy[c] = (uint32_t)b;
-            sumBusyPm += (uint32_t)b;
-            if (b > busy[d]) busy[d] = b;
-            if (b > maxBusyPm) maxBusyPm = (uint32_t)b;
+            cpuBusyNs[c] += b * ns / 1000;
+            if (b > rawBusy[d]) rawBusy[d] = b;
+            const uint32_t f = sheng_burst_filter_step(&burstSt[c], (uint32_t)b, ns, burstFilter);
+            sumBusyPm += f;
+            if (f > busy[d]) busy[d] = f;
+            if (f > maxBusyPm) maxBusyPm = f;
         }
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(dt, &ns);
         winNs += ns;
         native_cpufreq_rec rec = {};
         rec.abs = t;
@@ -1206,13 +1220,13 @@ void governorThread(void *, wait_result_t) {
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
             if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {
-                snapshotDomain(d, false, false, (uint32_t)busy[d]);
+                snapshotDomain(d, false, false, (uint32_t)rawBusy[d]);
                 continue;
             }
             Levels &l = gLevels[d];
             if (!ready[d]) {
                 buildLevels(d);
-                if (!l.count) {snapshotDomain(d, true, false, (uint32_t)busy[d]); continue;}
+                if (!l.count) {snapshotDomain(d, true, false, (uint32_t)rawBusy[d]); continue;}
                 w.preKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
                 cur[d] = sheng_cpufreq_effective_max_index(l.khz, l.count, d, policy.max_khz[d], effPolicyThermPct, effEFloorKHz);
                 setLevel(d, cur[d]);
@@ -1258,13 +1272,16 @@ void governorThread(void *, wait_result_t) {
                     while (want < effMax && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[effMax] * SHENG_CPUFREQ_LPM_HID_PCT) ++want;
                 } else if (sheng_cpufreq_use_p_quiet_floor(
                                policy.allow_quiet_floor, brightSave, framing ? 1 : 0, boost ? 1 : 0,
-                               hasGpuRender ? 1 : 0, busy[d], quietNs[d])) {
+                               hasGpuRender ? 1 : 0, busy[d], quietNs[d]) || (burstFilter && rawBusy[d] >= 500u)) {
+                    // A filtered burst still runs at half speed or more instead of stretching out at the lowest level.
                     while (want < effMax && l.khz[want] * 2 < l.khz[effMax]) ++want;
                 }
             } else {
-                if (effEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
+                // A filtered burst gets the floor back that a still bright desktop drops.
+                const uint32_t eFloorKHz = (burstFilter && rawBusy[0] >= 500u) ? gEFloorKHz : effEFloorKHz;
+                if (eFloorKHz && l.khz[nonTurboMax] >= 1500000) {
                     // Keep CPU0-2 (A510/E) above 307 MHz while display is on; drop to lut_min when panel_off && gPanelOffSave.
-                    while (want < effMax && l.khz[want] < effEFloorKHz) ++want;
+                    while (want < effMax && l.khz[want] < eFloorKHz) ++want;
                 }
                 // Desktop HID burst: lift A510 (independent VDD_APC0 rail) floor to ~75% effMax (~1.5 GHz)
                 // so synchronous XPC daemons (cfprefsd/lsd/tccd/runningboardd) do not stall ExtensionKit/UI clicks.
@@ -1377,11 +1394,12 @@ void governorThread(void *, wait_result_t) {
                 downNs[d] = 0;
             }
             khzNs[d] += (uint64_t)levelKHz(l, cur[d]) / 1000 * ns;
-            busyNs[d] += busy[d] * ns / 10;
-            snapshotDomain(d, true, ready[d], (uint32_t)busy[d]);
+            busyNs[d] += rawBusy[d] * ns / 10;
+            if (cur[d] >= effMax) topNs[d] += ns;
+            snapshotDomain(d, true, ready[d], (uint32_t)rawBusy[d]);
             rec.vote_mhz[d] = (uint16_t)(levelKHz(l, cur[d]) / 1000);
             rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
-            rec.busy_pm[d] = (uint16_t)busy[d];
+            rec.busy_pm[d] = (uint16_t)rawBusy[d];
         }
         if (gL3.va && gMode >= 3 && (rd32(gL3.va, kRegEnable) & 1)) {
             const int l3IdleSave = (gIdleL3Save && powerMode == SHENG_PM_AUTO) ? 1 : 0;
@@ -1392,18 +1410,18 @@ void governorThread(void *, wait_result_t) {
             if (!l3Ready) {
                 buildL3Levels();
                 if (gL3Levels.count) {
-                    l3Cur = sheng_cpufreq_l3_target_index_b2(
+                    l3Cur = sheng_cpufreq_l3_target_index_b3(
                         gL3Levels.count, policy.l3_mode, maxBusyPm, framing ? 1 : 0,
-                        boost ? 1 : 0, gpuBusyPm, l3IdleSave, l3IdleQuiet, desktopCompose);
+                        boost ? 1 : 0, gpuBusyPm, l3IdleSave, l3IdleQuiet, desktopCompose, burstFilter);
                     setL3Level(l3Cur);
                     l3Ready = true;
                 } else if (gL3.voted < 0) {
                     voteL3();
                 }
             } else if (gL3Levels.count) {
-                unsigned wantL3 = sheng_cpufreq_l3_target_index_b2(
+                unsigned wantL3 = sheng_cpufreq_l3_target_index_b3(
                     gL3Levels.count, policy.l3_mode, maxBusyPm, framing ? 1 : 0,
-                    boost ? 1 : 0, gpuBusyPm, l3IdleSave, l3IdleQuiet, desktopCompose);
+                    boost ? 1 : 0, gpuBusyPm, l3IdleSave, l3IdleQuiet, desktopCompose, burstFilter);
                 unsigned maxL3 = sheng_cpufreq_l3_target_index(gL3Levels.count, policy.l3_mode, 1000u, 1);
                 const uint32_t gkL3Cap = sheng_game_knee_l3_cap_khz(pHotMc, gGameKneeEnabled ? 1 : 0, gameKneeActive ? 1 : 0);
                 if (gkL3Cap > 0u) {
@@ -1479,7 +1497,8 @@ void governorThread(void *, wait_result_t) {
                 if (armcpu_spi_park_to_boot(0) == 0) spiParked = false;
             }
         }
-        active = framing || boost || (!panelOff && (busy[1] >= 350 || busy[2] >= 350));
+        // From the window itself: a burst is followed in 8 ms steps, so that one which lasts passes the filter in time.
+        active = framing || boost || (!panelOff && (rawBusy[1] >= 350 || rawBusy[2] >= 350));
         if (gMemBcm.ready) {
             lockMemBcm();
             reclaimMemBcmInFlight();
@@ -1525,11 +1544,16 @@ void governorThread(void *, wait_result_t) {
                 native_cpufreq_gov[d * 3] = changes[d];
                 native_cpufreq_gov[d * 3 + 1] = (uint32_t)(khzNs[d] / winNs);
                 native_cpufreq_gov[d * 3 + 2] = (uint32_t)(busyNs[d] / winNs);
-                changes[d] = 0; khzNs[d] = busyNs[d] = 0;
+                gMeanTopPct[d] = (uint8_t)(topNs[d] * 100 / winNs);
+                changes[d] = 0; khzNs[d] = busyNs[d] = topNs[d] = 0;
                 native_cpufreq_ramp[d * 3] = full[d];
                 native_cpufreq_ramp[d * 3 + 1] = late[d];
                 native_cpufreq_ramp[d * 3 + 2] = fullVote[d] ? (uint32_t)(fullState[d] * 100 / fullVote[d]) : 0;
                 full[d] = late[d] = 0; fullVote[d] = fullState[d] = 0;
+            }
+            for (unsigned c = 0; c < kCpus; ++c) {
+                gMeanCpuPm[c] = (uint16_t)(cpuBusyNs[c] * 1000 / winNs);
+                cpuBusyNs[c] = 0;
             }
             winNs = 0;
         }
@@ -1561,6 +1585,8 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
         "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u want=%u cap=%u clamps=%u fails=%u\n";
     static const char kFmtBusy[] CF_RO_CONST =
         "cpu_busy_pm=%u,%u,%u,%u,%u,%u,%u,%u\n";
+    static const char kFmtMean[] CF_RO_CONST =
+        "gov10s mhz=%u/%u/%u top_pct=%u/%u/%u cpu_mean_pm=%u,%u,%u,%u,%u,%u,%u,%u\n";
     static const char kCpus0[] CF_RO_CONST = "0-2", kCpus1[] CF_RO_CONST = "3-6", kCpus2[] CF_RO_CONST = "7";
     static const char kCore0[] CF_RO_CONST = "A510/E", kCore1[] CF_RO_CONST = "A715+A710/M", kCore2[] CF_RO_CONST = "X3/P";
     size_t n = (size_t)snprintf(out, capacity, kFmtVer,
@@ -1586,6 +1612,9 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
     if (n < capacity) n += (size_t)snprintf(out + n, capacity - n, kFmtBusy,
         s.cpuBusyPm[0], s.cpuBusyPm[1], s.cpuBusyPm[2], s.cpuBusyPm[3],
         s.cpuBusyPm[4], s.cpuBusyPm[5], s.cpuBusyPm[6], s.cpuBusyPm[7]);
+    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n, kFmtMean,
+        native_cpufreq_gov[1], native_cpufreq_gov[4], native_cpufreq_gov[7], gMeanTopPct[0], gMeanTopPct[1], gMeanTopPct[2],
+        gMeanCpuPm[0], gMeanCpuPm[1], gMeanCpuPm[2], gMeanCpuPm[3], gMeanCpuPm[4], gMeanCpuPm[5], gMeanCpuPm[6], gMeanCpuPm[7]);
     return n < capacity ? n + 1 : capacity; // Include the NUL for CTLTYPE_STRING and size-only sysctl queries.
 }
 
