@@ -121,5 +121,11 @@ hb_sleep = probe.index('sheng_system_sleeping', hb_start)
 if not (hb_start < hb_sleep < hb_mmio):
     raise SystemExit('FAIL: heartbeat() must gate on sheng_system_sleeping before any GMU/GPU MMIO')
 
-print('PASS: GpuPowerProbe sleep quiesce, heartbeat MMIO gating, GPU LLCC, gpu-preempt=1, gop-timed-present=1, and runtime DCVS wiring')
+acd_start = probe.index('void aossAcdThread(')
+acd_end = probe.index('void notifyAossAcd(', acd_start)
+acd_body = probe[acd_start:acd_end]
+if 'rc == -60' not in acd_body or 'timeouts >= 5u' not in acd_body:
+    raise SystemExit('FAIL: aossAcdThread() must retry QMP -60 (ETIMEDOUT) up to 5 times')
+
+print('PASS: GpuPowerProbe sleep quiesce, heartbeat MMIO gating, GPU LLCC, gpu-preempt=1, gop-timed-present=1, AOSS ACD retry, and runtime DCVS wiring')
 

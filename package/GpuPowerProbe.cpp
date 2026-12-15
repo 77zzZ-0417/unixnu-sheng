@@ -2865,12 +2865,17 @@ void gmuColdStart(const gpb_result &r) {
 void aossAcdThread(void *, wait_result_t) {
     static const char kAcdOn[] GP_RO_CONST = "{class: gpu, res: acd, val: 1}";
     thread_set_thread_name(current_thread(), "gpu acd aoss");
+    unsigned timeouts = 0;
     for (unsigned i = 0; i < 240; ++i) {
         native_gpu_acd[2] = native_gpu_acd[2] + 1;
         const int rc = sheng_aoss_qmp_send(kAcdOn);
         native_gpu_acd[1] = rc;
         if (rc == 0) {native_gpu_acd[3] = 1; return;}
-        if (rc != -35 && rc != -16) return;
+        if (rc == -60) {
+            if (++timeouts >= 5u) return;
+        } else if (rc != -35 && rc != -16) {
+            return;
+        }
         IOSleep(250);
     }
 }
