@@ -93,6 +93,8 @@ volatile int32_t native_thermal_now[8];
 volatile uint32_t native_thermal_lmh[3][8];
 volatile uint32_t sheng_system_sleeping;
 volatile uint32_t native_legacy_panel_off;
+volatile uint32_t native_legacy_direct[14];
+volatile uint32_t native_legacy_swapstat[16];
 volatile uint32_t sheng_thermal_pressure_level;
 volatile uint32_t sheng_power_mode;
 volatile uint32_t sheng_sched_low_power;
@@ -3117,6 +3119,172 @@ static int idleBurstTest() {
     return 0;
 }
 
+static int uiDeadlineBoostTest() {
+    // 1. Pure-C trigger & per-domain floor rules.
+    CHECK(sheng_cpufreq_ui_deadline_trigger(0u, SHENG_CPUFREQ_PM_AUTO, 0u, 0, 0, 0, 0u, 0u, 0u, 0u, 100ull, 100ull) == 0);
+    CHECK(sheng_cpufreq_ui_deadline_trigger(0u, SHENG_CPUFREQ_PM_AUTO, 0u, 0, 0, 0, 1u, 0u, 0u, 0u, 100ull, 100ull) == 1);
+    CHECK(sheng_cpufreq_ui_deadline_trigger(0u, SHENG_CPUFREQ_PM_AUTO, 0u, 0, 0, 0, 0u, 1u, 0u, 0u, 100ull, 100ull) == 1);
+    CHECK(sheng_cpufreq_ui_deadline_trigger(0u, SHENG_CPUFREQ_PM_AUTO, 0u, 0, 0, 1, 0u, 0u, 1u, 0u, 450ull, 0ull) == 1);
+    CHECK(sheng_cpufreq_ui_deadline_trigger(0u, SHENG_CPUFREQ_PM_AUTO, 0u, 0, 0, 1, 0u, 0u, 1u, 0u, 200ull, 200ull) == 0);
+    // Suppressed during 3D gaming (render_framing / has_gpu_render), panel_off, LPM, and severe thermal pressure (>= 3).
+    CHECK(sheng_cpufreq_ui_deadline_trigger(0u, SHENG_CPUFREQ_PM_AUTO, 0u, 1, 0, 1, 1u, 1u, 2u, 2u, 800ull, 800ull) == 0);
+    CHECK(sheng_cpufreq_ui_deadline_trigger(0u, SHENG_CPUFREQ_PM_AUTO, 0u, 0, 1, 1, 1u, 1u, 2u, 2u, 800ull, 800ull) == 0);
+    CHECK(sheng_cpufreq_ui_deadline_trigger(1u, SHENG_CPUFREQ_PM_AUTO, 0u, 0, 0, 1, 1u, 1u, 2u, 2u, 800ull, 800ull) == 0);
+    CHECK(sheng_cpufreq_ui_deadline_trigger(0u, SHENG_CPUFREQ_PM_LOW_POWER, 0u, 0, 0, 1, 1u, 1u, 2u, 2u, 800ull, 800ull) == 0);
+    CHECK(sheng_cpufreq_ui_deadline_trigger(0u, SHENG_CPUFREQ_PM_AUTO, 3u, 0, 0, 1, 1u, 1u, 2u, 2u, 800ull, 800ull) == 0);
+
+    // Floors: off -> 0; busy P -> 85% / >=62% -> 100%; sibling idle P -> 58%; busy E -> 70%; idle E -> 0%.
+    CHECK(sheng_cpufreq_ui_deadline_floor_pct(1u, 0, 500ull, 500ull) == 0u);
+    CHECK(sheng_cpufreq_ui_deadline_floor_pct(1u, 1, 420ull, 100ull) == 85u);
+    CHECK(sheng_cpufreq_ui_deadline_floor_pct(2u, 1, 620ull, 100ull) == 100u);
+    CHECK(sheng_cpufreq_ui_deadline_floor_pct(2u, 1, 0ull, 0ull) == 58u);
+    CHECK(sheng_cpufreq_ui_deadline_floor_pct(0u, 1, 480ull, 100ull) == 70u);
+    CHECK(sheng_cpufreq_ui_deadline_floor_pct(0u, 1, 100ull, 100ull) == 0u);
+
+    // 2. Production governorThread() under bright_save=3:
+    //    - Still bright desktop idles at 307/499/595 MHz, L3=307 MHz, ui_boost=0 (zero idle regression).
+    //    - 1st tick after GPU >= 8 ms wait (native_legacy_direct[13]++) instantly bypasses bright_save=3 burst filter:
+    //      busy d1 (50%) >= 85% ceiling, sibling idle d2 (0%) >= 58% warm floor, busy d0 (55%) >= 70% floor, L3=top, ui_boost=1!
+    //    - After 250 ms boost expires + idle quiet, cleanly drops back to 307/499/595 MHz, L3=307 MHz, ui_boost=0!
+    std::memset((void *)native_legacy_direct, 0, sizeof native_legacy_direct);
+    std::memset((void *)native_legacy_swapstat, 0, sizeof native_legacy_swapstat);
+    setupBurstDevice();
+    __atomic_store_n(&sheng_bright_save, 3u, __ATOMIC_RELEASE);
+    const uint64_t t0 = nsForRaw(gAbsTime.load());
+    const uint64_t tInject = t0 + 500000000ull;   // 500 ms idle first
+    const uint64_t tEnd = tInject + 800000000ull; // then 800 ms to observe boost + expiry + idle return
+    uint32_t idleD0 = 0, idleD1 = 0, idleD2 = 0, idleL3 = 0;
+    uint32_t boostD0 = 0, boostD1 = 0, boostD2 = 0, boostL3 = 0;
+    uint32_t afterD0 = 0, afterD1 = 0, afterD2 = 0, afterL3 = 0;
+    std::string idleSnap, boostSnap, afterSnap;
+    bool injected = false, capturedBoost = false;
+    runBusyModel(tEnd, [&](uint64_t start, uint64_t dt, std::array<uint64_t, 8> &busyNs) {
+        if (start >= t0 + 420000000ull && start < tInject && idleSnap.empty()) {
+            idleD0 = kBurstD0L[std::min(gWindows[0][0x320 / 4], 5u)] * 19200u;
+            idleD1 = kBurstD1L[std::min(gWindows[1][0x320 / 4], kD1Top)] * 19200u;
+            idleD2 = kBurstD2L[std::min(gWindows[2][0x320 / 4], 8u)] * 19200u;
+            idleL3 = kBurstL3L[std::min(gWindows[3][0x90 / 4], kL3Top)] * 19200u;
+            idleSnap = snapshot();
+        }
+        if (!injected && start >= tInject) {
+            injected = true;
+            native_legacy_direct[13] = native_legacy_direct[13] + 1u; // GPU >= 8 ms frame wait
+            // Busy d1 (cpu 3 @ 50%), sibling idle d2 (cpu 7 @ 0%), busy d0 (cpu 0 @ 55%) on 1st tick!
+            busyNs[0] = dt * 55 / 100;
+            busyNs[3] = dt * 50 / 100;
+            return;
+        }
+        if (injected && !capturedBoost) {
+            // Very next IOSleep entry immediately after the 1st boosted governor tick!
+            capturedBoost = true;
+            boostD0 = kBurstD0L[std::min(gWindows[0][0x320 / 4], 5u)] * 19200u;
+            boostD1 = kBurstD1L[std::min(gWindows[1][0x320 / 4], kD1Top)] * 19200u;
+            boostD2 = kBurstD2L[std::min(gWindows[2][0x320 / 4], 8u)] * 19200u;
+            boostL3 = kBurstL3L[std::min(gWindows[3][0x90 / 4], kL3Top)] * 19200u;
+            boostSnap = snapshot();
+        }
+        if (start >= tEnd - 40000000ull) {
+            afterD0 = kBurstD0L[std::min(gWindows[0][0x320 / 4], 5u)] * 19200u;
+            afterD1 = kBurstD1L[std::min(gWindows[1][0x320 / 4], kD1Top)] * 19200u;
+            afterD2 = kBurstD2L[std::min(gWindows[2][0x320 / 4], 8u)] * 19200u;
+            afterL3 = kBurstL3L[std::min(gWindows[3][0x90 / 4], kL3Top)] * 19200u;
+            afterSnap = snapshot();
+        }
+    });
+    finishBurstDevice();
+    // Idle baseline (zero regression under bright_save=3):
+    CHECK(idleD0 == 307200u && idleD1 == 499200u && idleD2 == 595200u && idleL3 == 307200u);
+    CHECK(lineFor(idleSnap, "version=").find("ui_boost=0") != std::string::npos);
+    // 1st-tick instant uiDeadlineBoost:
+    const uint32_t d0Max = kBurstD0L[5] * 19200u;      // 2016000 kHz
+    const uint32_t d1Max = kBurstD1L[kD1Top] * 19200u; // 2803200 kHz
+    const uint32_t d2Max = kBurstD2L[8] * 19200u;      // 2956800 kHz
+    const uint32_t l3Max = kBurstL3L[kL3Top] * 19200u; // 1804800 kHz
+    CHECK(capturedBoost);
+    CHECK(boostD1 * 100ull >= (uint64_t)d1Max * 85ull); // busy P-core >= 85%
+    CHECK(boostD2 * 100ull >= (uint64_t)d2Max * 58ull); // sibling idle P-core >= 58% warm floor!
+    CHECK(boostD0 * 100ull >= (uint64_t)d0Max * 70ull); // busy E-core >= 70%
+    CHECK(boostL3 == l3Max);
+    CHECK(lineFor(boostSnap, "version=").find("ui_boost=1") != std::string::npos);
+    // Clean return to idle after 250 ms hold expires:
+    CHECK(afterD0 == 307200u && afterD1 == 499200u && afterD2 == 595200u && afterL3 == 307200u);
+    CHECK(lineFor(afterSnap, "version=").find("ui_boost=0") != std::string::npos);
+
+    // 3. DPU fence_miss (native_legacy_swapstat[5]++) + 65% P-core load -> 1st-tick 100% effMax jump!
+    std::memset((void *)native_legacy_direct, 0, sizeof native_legacy_direct);
+    std::memset((void *)native_legacy_swapstat, 0, sizeof native_legacy_swapstat);
+    setupBurstDevice();
+    __atomic_store_n(&sheng_bright_save, 3u, __ATOMIC_RELEASE);
+    const uint64_t t1 = nsForRaw(gAbsTime.load());
+    uint32_t missD1 = 0;
+    bool missInjected = false, missCaptured = false;
+    runBusyModel(t1 + 400000000ull, [&](uint64_t start, uint64_t dt, std::array<uint64_t, 8> &busyNs) {
+        if (!missInjected && start >= t1 + 250000000ull) {
+            missInjected = true;
+            native_legacy_swapstat[5] = native_legacy_swapstat[5] + 1u; // DPU latch-in-flight fence miss
+            busyNs[3] = dt * 65 / 100; // >= 62% -> 100% effMax on tick 1
+            return;
+        }
+        if (missInjected && !missCaptured) {
+            missCaptured = true;
+            missD1 = kBurstD1L[std::min(gWindows[1][0x320 / 4], kD1Top)] * 19200u;
+        }
+    });
+    finishBurstDevice();
+    CHECK(missCaptured && missD1 == d1Max);
+
+    // 4. Active 3D gaming (hasGpuRender=true) suppresses uiDeadlineBoost completely.
+    std::memset((void *)native_legacy_direct, 0, sizeof native_legacy_direct);
+    std::memset((void *)native_legacy_swapstat, 0, sizeof native_legacy_swapstat);
+    setupBurstDevice();
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    const uint64_t t2 = nsForRaw(gAbsTime.load());
+    std::string gameSnap;
+    bool gameInjected = false;
+    runBusyModel(t2 + 120000000ull, [&](uint64_t start, uint64_t dt, std::array<uint64_t, 8> &busyNs) {
+        (void)dt; (void)busyNs;
+        if (!gameInjected && start >= t2 + 40000000ull) {
+            gameInjected = true;
+            native_legacy_direct[13] = native_legacy_direct[13] + 1u;
+            return;
+        }
+        if (gameInjected && gameSnap.empty()) gameSnap = snapshot();
+    });
+    finishBurstDevice();
+    CHECK(lineFor(gameSnap, "version=").find("ui_boost=0") != std::string::npos);
+
+    // 5. Snapshot thermal pressure >= 3 (while liveThermLevel == 0) clears rec.flags/gSnapshot.flags bit 2 -> ui_boost=0!
+    std::memset((void *)native_legacy_direct, 0, sizeof native_legacy_direct);
+    std::memset((void *)native_legacy_swapstat, 0, sizeof native_legacy_swapstat);
+    setupBurstDevice();
+    sheng_thermal_pressure_level = 0u;
+    native_thermal_info[0] = 2u;
+    native_thermal_info[1] = 1u;
+    native_thermal_now[0] = 60000;
+    native_thermal_now[1] = 60000;
+    native_thermal_now[2] = 60000;
+    gThermalPressureLevel = 3u;
+    const uint64_t t3 = nsForRaw(gAbsTime.load());
+    std::string thermSnap;
+    bool thermInjected = false;
+    runBusyModel(t3 + 120000000ull, [&](uint64_t start, uint64_t dt, std::array<uint64_t, 8> &busyNs) {
+        (void)dt; (void)busyNs;
+        if (!thermInjected && start >= t3 + 40000000ull) {
+            thermInjected = true;
+            native_legacy_direct[13] = native_legacy_direct[13] + 1u;
+            return;
+        }
+        if (thermInjected && thermSnap.empty()) thermSnap = snapshot();
+    });
+    gThermalPressureLevel = 0u;
+    finishBurstDevice();
+    CHECK(!thermSnap.empty() && lineFor(thermSnap, "version=").find("ui_boost=0") != std::string::npos);
+
+    std::memset((void *)native_legacy_direct, 0, sizeof native_legacy_direct);
+    std::memset((void *)native_legacy_swapstat, 0, sizeof native_legacy_swapstat);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string scenario(argv[1]);
@@ -3148,6 +3316,7 @@ int main(int argc, char **argv) {
     else if (scenario == "desktop-compose-save") result = desktopComposeSaveTest();
     else if (scenario == "desktop-state") result = desktopStateTest();
     else if (scenario == "idle-burst") result = idleBurstTest();
+    else if (scenario == "ui-deadline-boost") result = uiDeadlineBoostTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;

@@ -264,6 +264,187 @@ void testDesktopComposeSizing() {
     d = sheng_gpu_dcvs_decide(&cfg, &in, &hot);
     CHECK(d.want == cfg.floor && hot.cooling);
 }
+
+void testWave1BHighRateAnimAndColdWake() {
+    auto base = sheng_gpu_dcvs_make_config(3, 3, 400, true, 95, 5);
+    sheng_gpu_dcvs_set_display_wake_mode(&base, SHENG_GPU_DISPLAY_WAKE_DESKTOP);
+    auto cfg = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0, false);
+    sheng_gpu_dcvs_apply_bright_save(&cfg, SHENG_GPU_PM_AUTO, false, false, true);
+    CHECK(cfg.floor == 1 && cfg.active_floor == 3 && cfg.allow_boost);
+
+    // 1. highRateAnim instant boost (even when sticky desktop sizing is active):
+    //    light 10% GPU load jumps L1 -> L6 (550 MHz), moderate 35% jumps to L7 (615 MHz).
+    ShengGpuDcvsState st = {};
+    auto in = baseInput(1);
+    in.desktop = true;
+    in.active_display_swaps = true;
+    in.high_rate_anim = true;
+    in.sum_busy = 1600000ull; // 10%
+    auto d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 6 && d.anim_boosted && d.display_boosted && d.reason == 7);
+
+    in.cur = 6;
+    in.sum_busy = 5600000ull; // 35%
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 7 && d.anim_boosted && d.display_boosted);
+
+    // 2. Display >= 8 ms wait (over8) & DPU fence_miss boost during activeDisplaySwaps / highRateAnim:
+    //    1x over8 -> L7 (615 MHz), >=2x over8 -> L8 (680 MHz); 1x fence_miss -> L6, >=2x -> L7.
+    st = {};
+    in = baseInput(1);
+    in.desktop = true;
+    in.active_display_swaps = true;
+    in.sum_over8 = 1u;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 7 && d.anim_boosted && d.display_boosted && d.reason == 1);
+
+    in.sum_over8 = 2u;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == SHENG_GPU_TOP && d.anim_boosted && d.display_boosted && d.reason == 1);
+
+    in = baseInput(1);
+    in.desktop = true;
+    in.active_display_swaps = true;
+    in.high_rate_anim = true;
+    in.sum_fence_miss = 2u;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 7 && d.anim_boosted && d.display_boosted && d.reason == 1);
+
+    // 3. CP_RB_WPTR 50 us cold-wake jump (< 75 C from idle L1/L2):
+    //    jumps immediately to L6 (550 MHz) even with 0 measured busy yet; blocked at >= 75 C or L3 loading screen.
+    CHECK(sheng_gpu_dcvs_cold_wake_eligible(&cfg, false, 60000, 1));
+    CHECK(sheng_gpu_dcvs_cold_wake_eligible(&cfg, false, 74999, 2));
+    CHECK(!sheng_gpu_dcvs_cold_wake_eligible(&cfg, false, 75000, 1));
+    CHECK(!sheng_gpu_dcvs_cold_wake_eligible(&cfg, false, 60000, 3));
+    CHECK(!sheng_gpu_dcvs_cold_wake_eligible(&cfg, true, 60000, 1));
+
+    st = {};
+    in = baseInput(1);
+    in.desktop = true;
+    in.sum_busy = 0;
+    in.peak_mhz = 0;
+    in.need_mhz = 0;
+    in.gpu_mc = 60000;
+    in.submit_wake = true;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 6 && d.anim_boosted && d.reason == 6 && !d.rested);
+
+    // >= 75 C cold-wake does not jump from idle L1 without highRateAnim/load.
+    in.gpu_mc = 75000;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 1 && !d.anim_boosted);
+
+    // L3 (348 MHz) low-rate loading screen does not jump to L6 on cold-wake.
+    in = baseInput(3);
+    in.gpu_mc = 60000;
+    in.submit_wake = true;
+    in.sum_busy = 1600000ull; // 10%
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 3 && !d.anim_boosted);
+
+    // 4. Clean return to L1 (220 MHz) after animation or 1-frame cold-wake blink stops (zero static idle regression):
+    //    - ui_anim_boost holds L6 while active display swaps continue.
+    st = {};
+    in = baseInput(6);
+    in.span_active = 0;
+    in.active = false;
+    in.busy_active = false;
+    in.sum_busy = 0;
+    in.active_display_swaps = true;
+    in.ui_anim_boost = true;
+    in.quiet_ns = 300000000ull;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 6 && !d.rested);
+
+    //    - Once animation stops, quiet_ns >= 400 ms rests cleanly to L1.
+    in.active_display_swaps = false;
+    in.ui_anim_boost = false;
+    in.quiet_ns = 400000000ull;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 1 && d.rested && d.reason == 4 && !d.anim_boosted);
+
+    //    - Isolated cold-wake cursor blink (cold_wake_only=true) returns cleanly to L1 in 200 ms.
+    in = baseInput(6);
+    in.span_active = 0;
+    in.active = false;
+    in.busy_active = false;
+    in.sum_busy = 0;
+    in.cold_wake_only = true;
+    in.quiet_ns = 200000000ull;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 1 && d.rested && d.reason == 4);
+
+    // 5. Power/thermal safety gates: LPM, PanelOff, and >= 95 C hard cooldown override all Wave 1B boosts;
+    //    CPUSS thermal_level=1 (4-thread background CPU load with cool GPU) still allows highRateAnim boost!
+    const auto lpm = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_LOW_POWER, false, 0, false);
+    const auto poff = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, true, 0, false);
+    const auto cpuHot = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 1, false);
+    const auto trap = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 3, false);
+    CHECK(!sheng_gpu_dcvs_cold_wake_eligible(&lpm, false, 50000, 1));
+    CHECK(!sheng_gpu_dcvs_cold_wake_eligible(&poff, false, 50000, 1));
+    CHECK(!sheng_gpu_dcvs_cold_wake_eligible(&trap, false, 50000, 1));
+    CHECK(sheng_gpu_dcvs_cold_wake_eligible(&cpuHot, false, 60000, 1));
+
+    st = {};
+    in = baseInput(1);
+    in.active_display_swaps = true;
+    in.high_rate_anim = true;
+    in.sum_over8 = 2u;
+    in.submit_wake = true;
+    in.gpu_mc = 60000;
+    d = sheng_gpu_dcvs_decide(&lpm, &in, &st);
+    CHECK(d.want == 3 && !d.anim_boosted); // LPM active_floor=3, allow_boost=false
+    d = sheng_gpu_dcvs_decide(&poff, &in, &st);
+    CHECK(d.want == 1 && !d.anim_boosted); // PanelOff active_floor=1, allow_boost=false
+    d = sheng_gpu_dcvs_decide(&cpuHot, &in, &st);
+    CHECK(d.want == SHENG_GPU_TOP && d.anim_boosted); // Cool GPU under CPU load still boosts!
+
+    // GPU die >= 95 C hard cooldown overrides all Wave 1B boosts to L1.
+    st = {};
+    in.gpu_mc = 95000;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 1 && d.cooling_sample && st.cooling && !d.anim_boosted);
+
+    // 6. Cold-wake non-storm gating: strictly disallowed at L3..L5 and >= 75 C even when display_wake is eligible.
+    for (unsigned lvl = 3u; lvl <= 5u; ++lvl) {
+        CHECK(!sheng_gpu_dcvs_cold_wake_eligible(&cfg, false, 55000, lvl));
+    }
+    CHECK(sheng_gpu_dcvs_eligible(&cfg, false, 80000, 1));
+    CHECK(!sheng_gpu_dcvs_cold_wake_eligible(&cfg, false, 80000, 1));
+    CHECK(!sheng_gpu_dcvs_cold_wake_eligible(&cfg, false, 75000, 2));
+
+    // 7. Time-bucketed 64 ms anim window: rapid sub-16 ms early wakeups (50 us / 2 ms) must NOT flush sumLatches!
+    ShengGpuAnimWindow w = {};
+    uint32_t sl = 0, so = 0, sm = 0;
+    // Steady 120 Hz animation: 2 latches per 16 ms across 3 buckets -> 6 latches in 48 ms.
+    sheng_gpu_anim_window_step(&w, 16000000ull, 2u, 0u, 0u, &sl, &so, &sm);
+    CHECK(sl == 2u);
+    sheng_gpu_anim_window_step(&w, 16000000ull, 2u, 1u, 0u, &sl, &so, &sm);
+    CHECK(sl == 4u && so == 1u);
+    sheng_gpu_anim_window_step(&w, 16000000ull, 2u, 0u, 1u, &sl, &so, &sm);
+    CHECK(sl == 6u && so == 1u && sm == 1u);
+    // 6 rapid 2 ms early display-wait / 50 us wake ticks (total 12 ms < 16 ms) with 0 new latches:
+    // must NOT rotate/flush any bucket; sum_latches stays 6 (>= 4 highRateAnim intact!).
+    for (unsigned i = 0; i < 6u; ++i) {
+        sheng_gpu_anim_window_step(&w, 2000000ull, 0u, 0u, 0u, &sl, &so, &sm);
+        CHECK(sl == 6u && so == 1u && sm == 1u);
+    }
+    // Additional 50 us wake ticks still stay inside the same 16 ms bucket.
+    for (unsigned i = 0; i < 10u; ++i) {
+        sheng_gpu_anim_window_step(&w, 50000ull, 0u, 0u, 0u, &sl, &so, &sm);
+        CHECK(sl == 6u && so == 1u && sm == 1u);
+    }
+    // Once animation stops and 4 x 16 ms = 64 ms elapses with 0 deltas, all sums decay cleanly to 0.
+    for (unsigned i = 0; i < 4u; ++i) {
+        sheng_gpu_anim_window_step(&w, 16000000ull, 0u, 0u, 0u, &sl, &so, &sm);
+    }
+    CHECK(sl == 0u && so == 0u && sm == 0u);
+    // Long idle gap (>= 80 ms) resets stale history and retains only the new tick's delta.
+    sheng_gpu_anim_window_step(&w, 16000000ull, 3u, 1u, 1u, &sl, &so, &sm);
+    CHECK(sl == 3u && so == 1u && sm == 1u);
+    sheng_gpu_anim_window_step(&w, 100000000ull, 1u, 0u, 0u, &sl, &so, &sm);
+    CHECK(sl == 1u && so == 0u && sm == 0u);
+}
 } // namespace
 
 int main() {
@@ -274,6 +455,7 @@ int main() {
     testThermalHeadroomAndCoolingHysteresis();
     testBrightSaveDesktopFloor();
     testDesktopComposeSizing();
+    testWave1BHighRateAnimAndColdWake();
     if (gFails) {
         std::fprintf(stderr, "gpu_dcvs_policy_host: %d failures\n", gFails);
         return 1;

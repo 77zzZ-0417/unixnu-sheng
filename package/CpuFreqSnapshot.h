@@ -284,6 +284,64 @@ static inline int sheng_desktop_compose_step(
 #define SHENG_BURST_TAU_NS 128000000ull
 #define SHENG_BURST_SUSTAIN_NS 64000000ull
 #define SHENG_BURST_HEAVY_PM 700u
+#define SHENG_UI_DEADLINE_HOLD_NS UINT64_C(250000000)
+#define SHENG_UI_DEADLINE_P_BUSY_PM 420u
+#define SHENG_UI_DEADLINE_P_JUMP_PM 620u
+#define SHENG_UI_DEADLINE_P_BUSY_PCT 85u
+#define SHENG_UI_DEADLINE_P_WARM_PCT 58u
+#define SHENG_UI_DEADLINE_E_BUSY_PM 480u
+#define SHENG_UI_DEADLINE_E_FLOOR_PCT 70u
+
+/* Wave 1B desktop 120 Hz UI deadline trigger: fires on DPU VSync/latch miss, GPU >= 8 ms
+ * display fence wait, or an active desktop framing burst with a busy P-core (>= 45%),
+ * strictly outside sustained 3D gaming (!render_framing && !has_gpu_render), panel-on,
+ * non-LPM, and non-severe thermal pressure (< 3). Zero effect on still bright desktops. */
+static inline int sheng_cpufreq_ui_deadline_trigger(
+    uint32_t panel_off,
+    uint32_t power_mode,
+    uint32_t thermal_level,
+    int render_framing,
+    int has_gpu_render,
+    int framing,
+    uint32_t fence_miss_delta,
+    uint32_t over8_delta,
+    uint32_t latch_delta,
+    uint32_t submit_delta,
+    uint64_t raw_busy_d1,
+    uint64_t raw_busy_d2)
+{
+    if (panel_off || power_mode == SHENG_CPUFREQ_PM_LOW_POWER || thermal_level >= 3u) return 0;
+    if (render_framing || has_gpu_render) return 0;
+    if (fence_miss_delta >= 1u || over8_delta >= 1u) return 1;
+    if (framing && (latch_delta >= 1u || submit_delta >= 2u) &&
+        (raw_busy_d1 >= 450ull || raw_busy_d2 >= 450ull)) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Wave 1B per-domain frequency floor (% of effMax) during 250 ms uiDeadlineBoost:
+ *   - Busy P-core (d > 0, raw >= 42% or eff >= 32%): >= 85% (and >= 62% jumps to 100% effMax).
+ *   - Sibling P-core (d > 0, light/idle): >= 58% warm floor preventing cold-core migration stutter.
+ *   - Busy E-core (d == 0, raw >= 48% or eff >= 42%): >= 70% floor.
+ *   - Idle E-core or uiDeadlineBoost == 0: 0 (no override; zero static idle regression). */
+static inline unsigned sheng_cpufreq_ui_deadline_floor_pct(
+    unsigned domain,
+    int ui_deadline_boost,
+    uint64_t raw_busy_pm,
+    uint64_t eff_busy_pm)
+{
+    if (!ui_deadline_boost) return 0u;
+    if (domain > 0u) {
+        if (raw_busy_pm >= SHENG_UI_DEADLINE_P_JUMP_PM) return 100u;
+        if (raw_busy_pm >= SHENG_UI_DEADLINE_P_BUSY_PM || eff_busy_pm >= 320ull)
+            return SHENG_UI_DEADLINE_P_BUSY_PCT;
+        return SHENG_UI_DEADLINE_P_WARM_PCT;
+    }
+    if (raw_busy_pm >= SHENG_UI_DEADLINE_E_BUSY_PM || eff_busy_pm >= 420ull)
+        return SHENG_UI_DEADLINE_E_FLOOR_PCT;
+    return 0u;
+}
 typedef struct {
     uint32_t avg_x16;
     uint32_t heavy_ns;

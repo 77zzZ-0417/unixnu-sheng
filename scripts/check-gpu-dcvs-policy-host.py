@@ -13,6 +13,7 @@ EXTENDED_TEST = r"""// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <cstdlib>
 #include <cstdint>
 #include "GpuDcvsPolicy.h"
+#include "GpuIfpc.h"
 
 namespace {
 int gFails = 0;
@@ -260,6 +261,21 @@ void testDesktopAwareTriStateDisplayWake() {
     sheng_gpu_dcvs_set_display_wake_mode(&base, 99u);
     CHECK(base.display_wake_mode == SHENG_GPU_DISPLAY_WAKE_ALWAYS && base.display_wake);
 }
+
+void testWave1BAnimIfpcPauseAndResume() {
+    // Active high-rate desktop animation (animIfpcHold=1 passed as active_render) pauses IFPC
+    // immediately via b58c19e's sheng_gpu_ifpc_should_pause(), even at light 10% GPU busy.
+    CHECK(sheng_gpu_ifpc_should_pause(6u, 1u, 100u, 1, 0, 0ull, 0) == 1);
+    CHECK(sheng_gpu_ifpc_should_pause(3u, 1u, 80u, 1, 0, 0ull, 0) == 1);
+    // Remains paused while animating even if quiet_ns advances.
+    CHECK(sheng_gpu_ifpc_should_pause(6u, 1u, 60u, 1, 0, 250000000ull, 1) == 1);
+    // Once animation stops (animIfpcHold=0) and GPU drops to L1 floor, stays paused below 200 ms quiet
+    // and resumes IFPC cleanly at >= 200 ms quiet (zero static idle power regression).
+    CHECK(sheng_gpu_ifpc_should_pause(1u, 1u, 0u, 0, 0, 199000000ull, 1) == 1);
+    CHECK(sheng_gpu_ifpc_should_pause(1u, 1u, 0u, 0, 0, 200000000ull, 1) == 0);
+    // Panel-off always resumes IFPC immediately even if active_render was set.
+    CHECK(sheng_gpu_ifpc_should_pause(6u, 1u, 100u, 1, 1, 0ull, 1) == 0);
+}
 } // namespace
 
 int main() {
@@ -267,11 +283,12 @@ int main() {
     testPanelOffPolicy();
     testThermalCooldownToL1AndPressureCeilings();
     testDesktopAwareTriStateDisplayWake();
+    testWave1BAnimIfpcPauseAndResume();
     if (gFails) {
         std::fprintf(stderr, "gpu_dcvs_policy_extended_host: %d failures\n", gFails);
         return 1;
     }
-    std::printf("PASS: gpu_dcvs_policy_extended_host (LPM, PanelOff, Thermal L1, Pressure ceilings, Tri-state DisplayWake)\n");
+    std::printf("PASS: gpu_dcvs_policy_extended_host (LPM, PanelOff, Thermal L1, Pressure ceilings, Tri-state DisplayWake, Wave 1B IFPC anim pause/resume)\n");
     return 0;
 }
 """

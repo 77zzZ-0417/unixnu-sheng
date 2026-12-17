@@ -59,6 +59,13 @@ typedef struct {
     bool wake_active;
     int32_t gpu_mc;
     bool desktop;               /* Wave B2 v2 (bright_save=2): the sticky desktop-compositing state from the CPU governor */
+    bool active_display_swaps;  /* Wave 1B: display latches active recently (<= 300 ms) */
+    bool high_rate_anim;        /* Wave 1B: high-rate 120 Hz desktop animation (>= 4 latches / 64 ms) */
+    bool ui_anim_boost;         /* Wave 1B: sticky ~250 ms UI animation hold latched on fence_miss / >= 8 ms wait */
+    bool submit_wake;           /* Wave 1B: CP_RB_WPTR cold-start submit wakeup from idle/low OPP */
+    bool cold_wake_only;        /* Wave 1B: current OPP raised solely by submit_wake (prompt 200 ms idle return) */
+    uint32_t sum_over8;         /* Wave 1B: >= 8 ms display fence waits in recent 64 ms window */
+    uint32_t sum_fence_miss;    /* Wave 1B: DPU latch-refused / fence-miss events in recent 64 ms window */
 } ShengGpuDcvsInput;
 
 typedef struct {
@@ -73,6 +80,7 @@ typedef struct {
     bool display_boosted;
     bool warm_capped;
     bool cooling_sample;
+    bool anim_boosted;
 } ShengGpuDcvsDecision;
 
 static inline unsigned sheng_gpu_level_for(uint64_t mhz)
@@ -245,12 +253,142 @@ static inline bool sheng_gpu_dcvs_eligible(const ShengGpuDcvsConfig *cfg, bool c
     return cfg->display_wake && !cooling && (gpu_mc == SHENG_GPU_THERMAL_NONE || gpu_mc < resume_mc) && cur < top;
 }
 
+/* Wave 1B: cold-wake CP_RB_WPTR submit wakeup eligibility when resting at idle L1/L2 (<= 295 MHz)
+ * below 75 C. Allows immediate ~50 us lift to L6 (550 MHz) so Frame 1 of Mission Control / Finder
+ * fullscreen / Genie never stalls at 220 MHz, while skipping hot GPUs, LPM, PanelOff, and L3+ loading. */
+#define SHENG_GPU_COLD_WAKE_MAX_MC 75000
+#define SHENG_GPU_COLD_WAKE_IDLE_NS 200000000ull
+#define SHENG_GPU_ANIM_BUCKETS 4u
+#define SHENG_GPU_ANIM_BUCKET_NS 16000000ull
+#define SHENG_GPU_ANIM_RESET_NS 80000000ull
+
+/* Time-bucketed 64 ms (4 x 16 ms) sliding window for display latches, >= 8 ms fence waits,
+ * and DPU latch-in-flight misses. Sub-16 ms early wakeups (2 ms display wait or 50 us cold-wake)
+ * accumulate inside the active 16 ms slot without rotating or flushing the 64 ms window. */
+typedef struct {
+    uint32_t latches[SHENG_GPU_ANIM_BUCKETS];
+    uint32_t over8[SHENG_GPU_ANIM_BUCKETS];
+    uint32_t fence_miss[SHENG_GPU_ANIM_BUCKETS];
+    uint64_t bucket_ns;
+    unsigned at;
+} ShengGpuAnimWindow;
+
+static inline void sheng_gpu_anim_window_reset(ShengGpuAnimWindow *w)
+{
+    if (!w) return;
+    for (unsigned i = 0u; i < SHENG_GPU_ANIM_BUCKETS; ++i) {
+        w->latches[i] = 0u;
+        w->over8[i] = 0u;
+        w->fence_miss[i] = 0u;
+    }
+    w->bucket_ns = 0ull;
+    w->at = 0u;
+}
+
+static inline void sheng_gpu_anim_window_step(
+    ShengGpuAnimWindow *w,
+    uint64_t dt_ns,
+    uint32_t latch_delta,
+    uint32_t over8_delta,
+    uint32_t miss_delta,
+    uint32_t *sum_latches_out,
+    uint32_t *sum_over8_out,
+    uint32_t *sum_miss_out)
+{
+    if (!w) return;
+    if (dt_ns >= SHENG_GPU_ANIM_RESET_NS) {
+        sheng_gpu_anim_window_reset(w);
+        w->latches[0] = latch_delta;
+        w->over8[0] = over8_delta;
+        w->fence_miss[0] = miss_delta;
+    } else {
+        w->bucket_ns += dt_ns;
+        while (w->bucket_ns >= SHENG_GPU_ANIM_BUCKET_NS) {
+            w->bucket_ns -= SHENG_GPU_ANIM_BUCKET_NS;
+            w->at = (w->at + 1u) % SHENG_GPU_ANIM_BUCKETS;
+            w->latches[w->at] = 0u;
+            w->over8[w->at] = 0u;
+            w->fence_miss[w->at] = 0u;
+        }
+        w->latches[w->at] += latch_delta;
+        w->over8[w->at] += over8_delta;
+        w->fence_miss[w->at] += miss_delta;
+    }
+    uint32_t sl = 0u, so = 0u, sm = 0u;
+    for (unsigned i = 0u; i < SHENG_GPU_ANIM_BUCKETS; ++i) {
+        sl += w->latches[i];
+        so += w->over8[i];
+        sm += w->fence_miss[i];
+    }
+    if (sum_latches_out) *sum_latches_out = sl;
+    if (sum_over8_out) *sum_over8_out = so;
+    if (sum_miss_out) *sum_miss_out = sm;
+}
+
+static inline bool sheng_gpu_dcvs_cold_wake_eligible(
+    const ShengGpuDcvsConfig *cfg,
+    bool cooling,
+    int32_t gpu_mc,
+    unsigned cur)
+{
+    const unsigned top = (cfg->max_level >= 1u && cfg->max_level <= SHENG_GPU_TOP) ? cfg->max_level : SHENG_GPU_TOP;
+    return cfg->allow_boost && !cooling && cur <= 2u && cur < top &&
+           (gpu_mc == SHENG_GPU_THERMAL_NONE || gpu_mc < SHENG_GPU_COLD_WAKE_MAX_MC);
+}
+
+/* Wave 1B: minimum OPP target for active high-rate desktop animations, >= 8 ms display fence misses,
+ * and < 75 C CP_RB_WPTR cold-wake bursts. Returns 0 when no Wave 1B boost applies (preserving static
+ * idle and low-rate loading-screen behaviour byte-for-byte). */
+static inline unsigned sheng_gpu_dcvs_anim_target(
+    const ShengGpuDcvsConfig *cfg,
+    const ShengGpuDcvsInput *in,
+    bool cooling)
+{
+    if (!cfg || !in || !cfg->allow_boost || cooling) return 0u;
+    const unsigned top = (cfg->max_level >= 1u && cfg->max_level <= SHENG_GPU_TOP) ? cfg->max_level : SHENG_GPU_TOP;
+    const uint64_t avg_pct = in->sum_ns ? (in->sum_busy * 100ull / in->sum_ns) : 0ull;
+    unsigned want = 0u;
+
+    if (in->sum_over8 >= 1u && (in->active_display_swaps || in->high_rate_anim || in->ui_anim_boost)) {
+        const unsigned target = (in->sum_over8 >= 2u || avg_pct >= 45ull)
+            ? top : (top >= 7u ? 7u : top);
+        if (target > want) want = target;
+    }
+    if (in->sum_fence_miss >= 1u &&
+        (in->high_rate_anim || in->ui_anim_boost ||
+         (in->active_display_swaps && (avg_pct >= 15ull || in->sum_over8 >= 1u)))) {
+        const unsigned target = (avg_pct >= 45ull)
+            ? top
+            : ((in->sum_fence_miss >= 2u || avg_pct >= 30ull)
+                ? (top >= 7u ? 7u : top)
+                : (top >= 6u ? 6u : top));
+        if (target > want) want = target;
+    }
+    if (in->high_rate_anim && (avg_pct >= 6ull || in->active)) {
+        const unsigned target = (avg_pct >= 30ull && top >= 7u) ? 7u : (top >= 6u ? 6u : top);
+        if (target > want) want = target;
+    }
+    if (in->ui_anim_boost && (in->active_display_swaps || avg_pct >= 30ull)) {
+        const unsigned target = ((in->sum_over8 >= 1u || in->sum_fence_miss >= 1u || avg_pct >= 30ull) && top >= 7u)
+            ? 7u : (top >= 6u ? 6u : top);
+        if (target > want) want = target;
+    }
+    if (in->submit_wake) {
+        const bool cold_temp_ok = (in->gpu_mc == SHENG_GPU_THERMAL_NONE || in->gpu_mc < SHENG_GPU_COLD_WAKE_MAX_MC);
+        if ((in->cur <= 2u && cold_temp_ok) || (in->high_rate_anim && avg_pct >= 6ull) || avg_pct >= 38ull) {
+            const unsigned target = top >= 6u ? 6u : top;
+            if (target > want) want = target;
+        }
+    }
+    return want > top ? top : want;
+}
+
 static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
     const ShengGpuDcvsConfig *cfg,
     const ShengGpuDcvsInput *in,
     ShengGpuDcvsState *st)
 {
-    ShengGpuDcvsDecision out = {in->cur, 0u, false, false, false, false};
+    ShengGpuDcvsDecision out = {in->cur, 0u, false, false, false, false, false};
     const unsigned top = (cfg->max_level >= 1u && cfg->max_level <= SHENG_GPU_TOP) ? cfg->max_level : SHENG_GPU_TOP;
     const unsigned tfloor = (cfg->thermal_floor >= 1u && cfg->thermal_floor <= cfg->floor) ? cfg->thermal_floor : cfg->floor;
     const bool display_bound = cfg->display_wake && in->active && in->disp_age_ns <= cfg->display_bound_ns;
@@ -292,8 +430,10 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
         } else {
             st->down = 0u;
         }
-    } else {
-        if (in->quiet_ns >= cfg->idle_ns) {
+    } else if (!in->ui_anim_boost) {
+        const uint64_t eff_idle_ns = (in->cold_wake_only && cfg->idle_ns > SHENG_GPU_COLD_WAKE_IDLE_NS)
+            ? SHENG_GPU_COLD_WAKE_IDLE_NS : cfg->idle_ns;
+        if (in->quiet_ns >= eff_idle_ns) {
             out.want = cfg->floor;
             out.reason = 4u;
             out.rested = true;
@@ -310,6 +450,26 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
         if (out.want < wake) {
             out.want = wake;
             out.reason = 6u;
+        }
+    }
+
+    const bool cooling_now = st->cooling || (in->gpu_mc != SHENG_GPU_THERMAL_NONE && in->gpu_mc >= cfg->max_mc);
+    const unsigned anim_want = sheng_gpu_dcvs_anim_target(cfg, in, cooling_now);
+    if (anim_want > 0u) {
+        st->down = 0u;
+        if (out.want < anim_want) {
+            out.want = anim_want;
+            out.anim_boosted = true;
+            out.rested = false;
+            if (in->sum_over8 >= 1u || in->sum_fence_miss >= 1u) {
+                out.display_boosted = true;
+                out.reason = 1u;
+            } else if (in->submit_wake && !in->high_rate_anim && !in->ui_anim_boost) {
+                out.reason = 6u;
+            } else {
+                out.display_boosted = true;
+                out.reason = 7u;
+            }
         }
     }
     if (out.want > top) {

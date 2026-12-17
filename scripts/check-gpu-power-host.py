@@ -60,6 +60,16 @@ required = [
     'sheng_gpu_ifpc_fenced_mmio(',
     'sheng_gpu_ifpc_evaluate_restart(',
     'SHENG_GPU_RESTART_ALLOW_SW_RESET',
+    'notifyGpuSubmitWake(',
+    'kDcvsSubmitWakeBit',
+    'kDcvsColdWakeReadyBit',
+    'sheng_gpu_dcvs_cold_wake_eligible(',
+    'sheng_gpu_anim_window_step(',
+    'highRateAnim',
+    'activeDisplaySwaps',
+    'uiAnimBoostActive',
+    'animIfpcHold',
+    'sheng_gpu_ifpc_should_pause(',
 ]
 for needle in required:
     if needle not in probe:
