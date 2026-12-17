@@ -253,17 +253,89 @@ static void test_dpcd_and_edid(void)
     // Formatter truncation safety
     struct ShengDpStatusSnapshot snap;
     memset(&snap, 0, sizeof(snap));
-    snap.enabled = 1u; snap.stage = 5u; snap.alt_valid = 1u; snap.dp_active = 1u;
+    snap.enabled = 1u; snap.dp_level = 2u; snap.stage = 6u; snap.alt_valid = 1u; snap.dp_active = 1u;
     snap.four_lane = 1u; snap.hpd_state = 1u; snap.svid = 0xff01u;
+    snap.trained = 1u; snap.cr_ok = 1u; snap.eq_ok = 1u; snap.link_rate_khz = 540000u; snap.link_lanes = 4u;
+    snap.lane_map = SHENG_DP_LANE_MAP_STRAIGHT; snap.tpg_enabled = 1u; snap.mainlink_ready = 1u;
     snap.edid = info;
     snap.edid_bytes = 128u;
     char full[1024];
     const size_t n = sheng_dp_format_status(full, sizeof(full), &snap);
     CHECK(n > 0u && n < sizeof(full));
     CHECK(strstr(full, "mode[0] 1920x1080@60") != NULL);
+    CHECK(strstr(full, "link trained=1") != NULL);
     char tiny[24];
     const size_t nt = sheng_dp_format_status(tiny, sizeof(tiny), &snap);
     CHECK(nt < sizeof(tiny) && tiny[sizeof(tiny) - 1] == '\0');
+}
+
+static void test_phase2_link_math_and_training(void)
+{
+    // Verify SM8550 QMP DP PHY v6/v4 offsets against mainline Linux headers
+    CHECK(SHENG_QMP_DP_PHY_PD_CTL == 0x018u);
+    CHECK(SHENG_QMP_DP_PHY_MODE == 0x01cu);
+    CHECK(SHENG_QMP_DP_PHY_AUX_INT_MASK == 0x054u);
+    CHECK(SHENG_QMP_DP_PHY_AUX_INT_CLR == 0x058u);
+    CHECK(SHENG_QMP_DP_PHY_VCO_DIV == 0x070u);
+    CHECK(SHENG_QMP_DP_PHY_AUX_INT_STAT == 0x0e0u);
+    CHECK(SHENG_QMP_DP_PHY_STATUS == 0x0e4u);
+
+    // Rational M/N approximation for DISPCC PIXEL0_RCG (widebus pclk/2 over 1350000 kHz VCO_DIV)
+    uint32_t m = 0, n = 0;
+    sheng_dp_rational_approx(74250u, 1350000u, 0xffffu, 0xffffu, &m, &n);
+    CHECK(m == 11u && n == 200u); // exact 74250 / 1350000 = 11 / 200!
+    sheng_dp_rational_approx(266625u, 1350000u, 0xffffu, 0xffffu, &m, &n);
+    CHECK(n > 0u && m <= n);
+    const uint64_t approx_khz = (1350000ULL * m) / n;
+    CHECK(approx_khz >= 266620ULL && approx_khz <= 266630ULL);
+
+    // Link rate chooser
+    struct ShengDpTiming fhd = {148500u, 1920, 280, 88, 44, 1080, 45, 4, 5, 60, 0, 0, 1};
+    struct ShengDpTiming qhd = {241500u, 2560, 160, 48, 32, 1440, 41, 3, 5, 60, 0, 1, 1};
+    struct ShengDpTiming uhd = {533250u, 3840, 160, 48, 32, 2160, 62, 3, 5, 60, 0, 1, 1};
+    CHECK(sheng_dp_choose_link_rate(&fhd, 4u, 810000u) == 162000u);
+    CHECK(sheng_dp_choose_link_rate(&fhd, 2u, 810000u) == 270000u);
+    CHECK(sheng_dp_choose_link_rate(&qhd, 4u, 810000u) == 270000u);
+    CHECK(sheng_dp_choose_link_rate(&uhd, 4u, 810000u) == 540000u);
+    CHECK(sheng_dp_choose_link_rate(&uhd, 2u, 810000u) == 810000u);
+
+    // Best mode picker under 2-lane HBR2 budget (540000*2/3.15 = 342857 kHz -> picks QHD, skips 4K60)
+    struct ShengDpEdidInfo ed;
+    memset(&ed, 0, sizeof(ed));
+    ed.valid = 1u;
+    ed.mode_count = 3u;
+    ed.modes[0] = uhd;
+    ed.modes[1] = qhd; ed.modes[1].preferred = 0u;
+    ed.modes[2] = fhd; ed.modes[2].preferred = 0u;
+    struct ShengDpTiming picked;
+    CHECK(sheng_dp_pick_best_mode(&ed, 2u, 540000u, &picked) == 1);
+    CHECK(picked.h_active == 2560u && picked.v_active == 1440u);
+    CHECK(sheng_dp_pick_best_mode(&ed, 4u, 540000u, &picked) == 1);
+    CHECK(picked.h_active == 3840u && picked.v_active == 2160u);
+
+    // TU / MVID / NVID math across 1080p60, 1440p60, 4K60
+    struct ShengDpTuParams tu;
+    CHECK(sheng_dp_calc_tu(&fhd, 270000u, 2u, &tu) == 1);
+    CHECK(tu.tu_size == 64u && tu.nvid == 0x8000u);
+    CHECK(tu.valid_upper >= 50u && tu.valid_upper <= 56u); // 64 * 148500*3 / 540000 = 52.8 -> 53
+    CHECK(tu.delay_start >= 16u && tu.mvid == 18022u);     // 148500*32768/270000 = 18022.4
+    CHECK(sheng_dp_calc_tu(&uhd, 540000u, 4u, &tu) == 1);
+    CHECK(tu.valid_upper >= 47u && tu.valid_upper <= 49u); // 64 * 533250*3 / 2160000 = 47.4 -> 48
+    CHECK(sheng_dp_calc_tu(&uhd, 162000u, 2u, &tu) == 0);  // oversubscribed must fail
+
+    // CR / EQ / swing-pre adjustment
+    uint8_t st[6] = {0x11u, 0x11u, 0x00u, 0x00u, 0x21u, 0x39u};
+    CHECK(sheng_dp_check_cr(st, 4u) == 1);
+    CHECK(sheng_dp_check_eq(st, 4u) == 0);
+    uint8_t v = 0, p = 0;
+    // lane0 req=1(v=1,p=0), lane1 req=2(v=2,p=0), lane2 req=9(v=1,p=2), lane3 req=3(v=3,p=0) -> max_v=3, max_p=2 -> clamped v=3,p=0
+    sheng_dp_adjust_levels(st, 4u, &v, &p);
+    CHECK(v == 3u && p == 0u);
+    // 2 lanes: lane0(v=1,p=0), lane1(v=2,p=0) -> v=2,p=0
+    sheng_dp_adjust_levels(st, 2u, &v, &p);
+    CHECK(v == 2u && p == 0u);
+    st[0] = 0x77u; st[1] = 0x77u; st[2] = 0x01u;
+    CHECK(sheng_dp_check_eq(st, 4u) == 1);
 }
 
 int main(void)
@@ -271,6 +343,7 @@ int main(void)
     test_altmode_wire();
     test_mux_planners();
     test_dpcd_and_edid();
+    test_phase2_link_math_and_training();
     printf("PASS sheng_dp_core_host (%d checks)\n", gChecks);
     return 0;
 }

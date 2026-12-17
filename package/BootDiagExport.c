@@ -821,7 +821,7 @@ static int unixnu_dp_status SYSCTL_HANDLER_ARGS {
   IOFreeData(text, capacity);
   return error;
 }
-static const char d_dp_status[] BDE_DC = "USB-C DisplayPort Alt-Mode status, DPCD capabilities, and EDID modes (dp=1)";
+static const char d_dp_status[] BDE_DC = "USB-C DisplayPort Alt-Mode status, DPCD, link training, and EDID modes (dp=1/2/3)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, unixnu_dp_status, "A", d_dp_status);
 
@@ -837,7 +837,7 @@ static int unixnu_dp_ctrl SYSCTL_HANDLER_ARGS {
   const int rc = sheng_dp_control(1, value);
   return rc == -2 ? EINVAL : rc < 0 ? ENOTSUP : 0;
 }
-static const char d_dp_ctrl[] BDE_DC = "USB-C DisplayPort diagnostic control (1=reprobe AUX/EDID, 2=read hw regs, 3=teardown)";
+static const char d_dp_ctrl[] BDE_DC = "USB-C DP ctrl: 1=reprobe 2=hw 3=off 4=train+TPG 5=TPG-off 6=flip-lanemap 7=next-mode";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_dp_ctrl, "I", d_dp_ctrl);
 

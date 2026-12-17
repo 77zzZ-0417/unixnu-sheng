@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host ASan/UBSan and wiring checks for ShengDp (Phase 1 USB-C DisplayPort Alt-Mode)."""
+"""Host ASan/UBSan and wiring checks for ShengDp (USB-C DisplayPort Alt-Mode)."""
 import subprocess
 import sys
 import tempfile
@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix='sheng-dp-host-') as tmp:
             raise SystemExit(f'FAIL: sheng dp host tests ({compiler} run)')
         print(f'{compiler}: {res.stdout.strip()}')
 
-# Verify Phase 1 wiring and safety invariants across board files.
+# Verify Phase 1 & Phase 2 wiring and safety invariants across board files.
 dp_src = (PACKAGE / 'ShengDp.cpp').read_text()
 for marker in (
     'PE_parse_boot_argn("dp"',
@@ -37,6 +37,16 @@ for marker in (
     'SHENG_GCC_USB3_COM_AUX_OFF',
     'SHENG_DP_MMIO_BASE',
     'SHENG_DISPCC_DPTX0_AUX_CBCR',
+    'SHENG_DISPCC_DPTX0_LINK_CBCR',
+    'SHENG_DISPCC_DPTX0_PIXEL0_CBCR',
+    'SHENG_DP_HBR2_SCRAM_RESET',
+    '0x00002000u',
+    'SHENG_QMP_DP_PHY_PD_CTL',
+    'SHENG_DP_P0_TPG_MAIN_CTRL',
+    'kShengQmpV6DpSerdes',
+    'kShengDpSwingHbrRbr',
+    'dpTrainAt',
+    'dpProgramStream',
     'wr32(ahb, SHENG_DP_INTR_STATUS, 0u)',
     'wr32(aux, SHENG_DP_HPD_INT_MASK, 0u)',
     'sheng_i2c_hub2_xfer',
@@ -47,6 +57,11 @@ for marker in (
 ):
     if marker not in dp_src:
         raise SystemExit(f'FAIL: ShengDp.cpp missing {marker!r}')
+
+qmp_tbl = (PACKAGE / 'ShengQmpDpTables.h').read_text()
+for marker in ('kShengQmpV6DpSerdes', 'kShengDpSwingHbrRbr', 'kShengDpSwingHbr23', '__DATA_CONST,__const'):
+    if marker not in qmp_tbl:
+        raise SystemExit(f'FAIL: ShengQmpDpTables.h missing {marker!r}')
 
 bat_src = (PACKAGE / 'ShengBattery.cpp').read_text()
 for marker in ('sheng_dp_altmode_start', 'sheng_dp_altmode_receive', '32780u'):
@@ -74,4 +89,4 @@ if dwc3_path.is_file():
         if marker not in dwc3_src:
             raise SystemExit(f'FAIL: QcomDwc3.cpp missing {marker!r}')
 
-print('PASS: sheng USB-C DP Phase 1 host tests and wiring invariants')
+print('PASS: sheng USB-C DP host tests and wiring invariants')

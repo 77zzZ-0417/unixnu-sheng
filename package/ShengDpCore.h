@@ -107,11 +107,22 @@ enum ShengPs5169Mode {
 #define SHENG_QMP_COM_TYPEC_CTRL        0x010u
 #define SHENG_QMP_COM_RESET_OVRD_CTRL   0x01cu
 
-// QMP DP SERDES / DP PHY registers
+// QMP DP SERDES / TX / DP PHY registers (verified against Linux phy-qcom-qmp-dp-phy{,-v4,-v6}.h & com/txrx-v6.h)
 #define SHENG_QMP_SERDES_BIAS_CLKBUF    0x0dcu
+#define SHENG_QMP_SERDES_RESETSM_CNTRL  0x118u
+#define SHENG_QMP_SERDES_CMN_STATUS     0x1d0u
+#define SHENG_QMP_SERDES_C_READY_STATUS 0x1f8u
+
+#define SHENG_QMP_TX_EMP_POST1_LVL      0x00cu
+#define SHENG_QMP_TX_DRV_LVL            0x014u
+#define SHENG_QMP_TX_TRANS_BIAS_EN      0x054u
+#define SHENG_QMP_TX_HIGHZ_DRVR_EN      0x058u
+#define SHENG_QMP_TX_POL_INV            0x05cu
+
 #define SHENG_QMP_DP_PHY_CFG            0x010u
 #define SHENG_QMP_DP_PHY_CFG1           0x014u
-#define SHENG_QMP_DP_PHY_PD_CTL         0x01cu
+#define SHENG_QMP_DP_PHY_PD_CTL         0x018u
+#define SHENG_QMP_DP_PHY_MODE           0x01cu
 #define SHENG_QMP_DP_PHY_AUX_CFG0       0x020u
 #define SHENG_QMP_DP_PHY_AUX_CFG1       0x024u
 #define SHENG_QMP_DP_PHY_AUX_CFG2       0x028u
@@ -122,8 +133,12 @@ enum ShengPs5169Mode {
 #define SHENG_QMP_DP_PHY_AUX_CFG7       0x03cu
 #define SHENG_QMP_DP_PHY_AUX_CFG8       0x040u
 #define SHENG_QMP_DP_PHY_AUX_CFG9       0x044u
-#define SHENG_QMP_DP_PHY_AUX_INT_MASK   0x058u
-#define SHENG_QMP_DP_PHY_AUX_INT_CLR    0x05cu
+#define SHENG_QMP_DP_PHY_AUX_INT_MASK   0x054u
+#define SHENG_QMP_DP_PHY_AUX_INT_CLR    0x058u
+#define SHENG_QMP_DP_PHY_VCO_DIV        0x070u
+#define SHENG_QMP_DP_PHY_TX01_LANE_CTL  0x078u
+#define SHENG_QMP_DP_PHY_TX23_LANE_CTL  0x09cu
+#define SHENG_QMP_DP_PHY_SPARE0         0x0c8u
 #define SHENG_QMP_DP_PHY_AUX_INT_STAT   0x0e0u
 #define SHENG_QMP_DP_PHY_STATUS         0x0e4u
 
@@ -171,6 +186,61 @@ enum ShengPs5169Mode {
 #define SHENG_DP_AUX_TRANS_CTRL         0x038u
 #define SHENG_DP_AUX_TIMEOUT_CNT        0x03cu
 #define SHENG_DP_AUX_LIMITS             0x040u
+
+// DP LINK offsets (relative to SHENG_DP_LINK_OFF = 0x0400, Linux dp_reg.h)
+#define SHENG_DP_MAINLINK_CTRL          0x000u
+#define SHENG_DP_STATE_CTRL             0x004u
+#define SHENG_DP_CONFIG_CTRL            0x008u
+#define SHENG_DP_SW_MVID                0x010u
+#define SHENG_DP_SW_NVID                0x018u
+#define SHENG_DP_TOTAL_HOR_VER          0x01cu
+#define SHENG_DP_START_HOR_VER          0x020u
+#define SHENG_DP_HSYNC_VSYNC_POL        0x024u
+#define SHENG_DP_ACTIVE_HOR_VER         0x028u
+#define SHENG_DP_MISC1_MISC0            0x02cu
+#define SHENG_DP_VALID_BOUNDARY         0x030u
+#define SHENG_DP_VALID_BOUNDARY2        0x034u
+#define SHENG_DP_LANE_MAPPING           0x038u
+#define SHENG_DP_MAINLINK_READY         0x040u
+#define SHENG_DP_MAINLINK_LEVELS        0x044u
+#define SHENG_DP_TU                     0x04cu
+#define SHENG_DP_HBR2_SCRAM_RESET       0x054u
+#define SHENG_DP_MISR_CTRL              0x0d0u
+#define SHENG_DP_MISR_R                 0x0d4u
+#define SHENG_DP_MISR_G                 0x0d8u
+#define SHENG_DP_MISR_B                 0x0dcu
+#define SHENG_DP_SRC_CRC_RG             0x154u
+#define SHENG_DP_SRC_CRC_B              0x158u
+#define SHENG_DP_SRC_CRC_CTRL           0x15cu
+#define SHENG_DP_COMP_MODE_CTRL         0x180u
+
+// DP P0 offsets (relative to SHENG_DP_P0_OFF = 0x1000)
+#define SHENG_DP_P0_BIST_ENABLE         0x000u
+#define SHENG_DP_P0_TIMING_ENG_EN       0x010u
+#define SHENG_DP_P0_INTF_CONFIG         0x014u
+#define SHENG_DP_P0_INTF_HSYNC_CTL      0x018u
+#define SHENG_DP_P0_INTF_VSYNC_PER_F0   0x01cu
+#define SHENG_DP_P0_INTF_VSYNC_PER_F1   0x020u
+#define SHENG_DP_P0_INTF_VSYNC_PW_F0    0x024u
+#define SHENG_DP_P0_INTF_VSYNC_PW_F1    0x028u
+#define SHENG_DP_P0_DISP_VSTART_F0      0x02cu
+#define SHENG_DP_P0_DISP_VSTART_F1      0x030u
+#define SHENG_DP_P0_DISP_VEND_F0        0x034u
+#define SHENG_DP_P0_DISP_VEND_F1        0x038u
+#define SHENG_DP_P0_ACTIVE_VSTART_F0    0x03cu
+#define SHENG_DP_P0_ACTIVE_VSTART_F1    0x040u
+#define SHENG_DP_P0_ACTIVE_VEND_F0      0x044u
+#define SHENG_DP_P0_ACTIVE_VEND_F1      0x048u
+#define SHENG_DP_P0_DISP_HCTL           0x04cu
+#define SHENG_DP_P0_ACTIVE_HCTL         0x050u
+#define SHENG_DP_P0_POLARITY_CTL        0x058u
+#define SHENG_DP_P0_TPG_MAIN_CTRL       0x060u
+#define SHENG_DP_P0_TPG_VIDEO_CFG       0x064u
+#define SHENG_DP_P0_DSC_DTO             0x07cu
+#define SHENG_DP_P0_STREAM_CFG          0x088u
+
+#define SHENG_DP_LANE_MAP_STRAIGHT      0xe4u
+#define SHENG_DP_LANE_MAP_REVERSED      0x1bu
 
 // DP INTR_STATUS bits (status = bit 3*k, ack = bit 3*k+1, mask = bit 3*k+2)
 #define SHENG_DP_INTR_AUX_DONE          (1u << 3)
@@ -262,9 +332,20 @@ struct ShengDpEdidInfo {
     struct ShengDpTiming modes[SHENG_DP_MAX_MODES];
 };
 
+struct ShengDpTuParams {
+    uint32_t tu_size;
+    uint32_t valid_upper;
+    uint32_t delay_start;
+    uint32_t valid_boundary;
+    uint32_t valid_boundary2;
+    uint32_t mvid;
+    uint32_t nvid;
+};
+
 struct ShengDpStatusSnapshot {
     uint8_t  enabled;
-    uint8_t  stage;          // 0=off, 1=idle, 2=altmode_rx, 3=mux_ready, 4=aux_ready, 5=edid_ready
+    uint8_t  dp_level;       // boot-arg dp=<1|2|3>
+    uint8_t  stage;          // 0=off, 1=idle, 2=altmode_rx, 3=mux_ready, 4=aux_ready, 5=edid_ready, 6=trained, 7=streaming
     uint8_t  alt_valid;
     uint8_t  dp_active;
     uint8_t  four_lane;
@@ -290,6 +371,33 @@ struct ShengDpStatusSnapshot {
     uint8_t  sink_count;
     uint32_t edid_bytes;
     struct ShengDpEdidInfo edid;
+    // Phase 2: Link Training & stream/TPG telemetry
+    uint8_t  trained;
+    uint8_t  cr_ok;
+    uint8_t  eq_ok;
+    uint8_t  train_v;
+    uint8_t  train_p;
+    uint8_t  link_lanes;
+    uint8_t  tpg_enabled;
+    uint8_t  mainlink_ready;
+    uint8_t  lane_map;
+    uint32_t link_rate_khz;
+    uint32_t phy_cready;
+    uint32_t phy_cmn;
+    uint32_t phy_stat;
+    uint32_t mainlink_ready_raw;
+    uint32_t pixel_m;
+    uint32_t pixel_n;
+    uint32_t mvid;
+    uint32_t nvid;
+    uint8_t  active_mode_valid;
+    struct ShengDpTiming active_mode;
+    // Phase 3: DPU 9.0 INTF_0 scanout telemetry
+    uint8_t  dpu_active;
+    uint8_t  dpu_dual;
+    uint32_t dpu_flips;
+    uint32_t dpu_frames;
+    uint32_t ext_vblanks;
 };
 
 // ---- Pure-C helpers ----
@@ -460,6 +568,214 @@ static inline uint32_t sheng_dp_bw_code_to_khz(uint8_t code)
     if (code >= 0x0au) return 270000u;
     if (code >= 0x06u) return 162000u;
     return 0u;
+}
+
+static inline uint8_t sheng_dp_khz_to_bw_code(uint32_t rate_khz)
+{
+    if (rate_khz >= 810000u) return 0x1eu;
+    if (rate_khz >= 540000u) return 0x14u;
+    if (rate_khz >= 270000u) return 0x0au;
+    return 0x06u;
+}
+
+static inline void sheng_dp_rational_approx(uint64_t num, uint64_t den,
+                                            uint32_t max_m, uint32_t max_n,
+                                            uint32_t *out_m, uint32_t *out_n)
+{
+    if (!den || !num || !max_m || !max_n) {
+        if (out_m) *out_m = 1u;
+        if (out_n) *out_n = 1u;
+        return;
+    }
+    if (num >= den) {
+        if (out_m) *out_m = 1u;
+        if (out_n) *out_n = 1u;
+        return;
+    }
+    uint64_t n0 = 0u, d0 = 1u, n1 = 1u, d1 = 0u;
+    uint64_t a = num, b = den;
+    while (b != 0u) {
+        const uint64_t q = a / b;
+        const uint64_t r = a % b;
+        const uint64_t n2 = n0 + q * n1;
+        const uint64_t d2 = d0 + q * d1;
+        if (n2 > max_m || d2 > max_n) {
+            uint64_t k_m = n1 ? (max_m - n0) / n1 : 0u;
+            uint64_t k_d = d1 ? (max_n - d0) / d1 : 0u;
+            uint64_t k = k_m < k_d ? k_m : k_d;
+            if (k > 0u) {
+                const uint64_t nc = n0 + k * n1;
+                const uint64_t dc = d0 + k * d1;
+                if (dc && nc <= max_m && dc <= max_n) {
+                    const uint64_t e_cur = (n1 * den > num * d1) ? (n1 * den - num * d1) : (num * d1 - n1 * den);
+                    const uint64_t e_cand = (nc * den > num * dc) ? (nc * den - num * dc) : (num * dc - nc * den);
+                    if (e_cand * d1 < e_cur * dc) {
+                        n1 = nc;
+                        d1 = dc;
+                    }
+                }
+            }
+            break;
+        }
+        n0 = n1; d0 = d1;
+        n1 = n2; d1 = d2;
+        a = b; b = r;
+    }
+    if (!n1 || !d1) { n1 = 1u; d1 = 1u; }
+    if (out_m) *out_m = (uint32_t)n1;
+    if (out_n) *out_n = (uint32_t)d1;
+}
+
+static inline uint32_t sheng_dp_max_pclk_for_link(uint32_t link_rate_khz, uint8_t lanes)
+{
+    // 8b/10b link bandwidth: link_rate_khz is already symbol rate (kSym/s = kBytes/s per lane);
+    // 24bpp RGB uses 3 bytes/pixel; keep 5% margin (divide by 3.15).
+    return (uint32_t)(((uint64_t)link_rate_khz * (uint64_t)lanes * 1000ULL) / 3150ULL);
+}
+
+static inline uint32_t sheng_dp_choose_link_rate(const struct ShengDpTiming *m,
+                                                 uint8_t lanes, uint32_t max_rate_khz)
+{
+    static const uint32_t kRates[4] = {162000u, 270000u, 540000u, 810000u};
+    if (!m || !lanes) return max_rate_khz ? max_rate_khz : 270000u;
+    for (unsigned i = 0; i < 4u; ++i) {
+        if (kRates[i] > max_rate_khz) break;
+        if (m->pixel_clock_khz <= sheng_dp_max_pclk_for_link(kRates[i], lanes)) return kRates[i];
+    }
+    return max_rate_khz ? max_rate_khz : 270000u;
+}
+
+static inline int sheng_dp_pick_best_mode(const struct ShengDpEdidInfo *edid,
+                                          uint8_t max_lanes, uint32_t max_rate_khz,
+                                          struct ShengDpTiming *out)
+{
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    const uint32_t cap_khz = sheng_dp_max_pclk_for_link(max_rate_khz, max_lanes);
+    if (edid && edid->valid && edid->mode_count > 0u) {
+        // 1. Prefer EDID preferred mode if within link budget
+        for (unsigned i = 0; i < edid->mode_count; ++i) {
+            if (edid->modes[i].preferred && edid->modes[i].pixel_clock_khz <= cap_khz) {
+                *out = edid->modes[i];
+                return 1;
+            }
+        }
+        // 2. Otherwise highest pixel throughput mode within budget
+        int best = -1;
+        uint64_t best_score = 0u;
+        for (unsigned i = 0; i < edid->mode_count; ++i) {
+            const struct ShengDpTiming *m = &edid->modes[i];
+            if (m->pixel_clock_khz > cap_khz) continue;
+            const uint64_t score = (uint64_t)m->h_active * m->v_active * m->refresh_hz;
+            if (score > best_score) { best_score = score; best = (int)i; }
+        }
+        if (best >= 0) {
+            *out = edid->modes[best];
+            return 1;
+        }
+    }
+    // Fallback standard 1080p60
+    out->pixel_clock_khz = 148500u;
+    out->h_active = 1920u; out->h_blank = 280u; out->h_front_porch = 88u; out->h_sync_width = 44u;
+    out->v_active = 1080u; out->v_blank = 45u;  out->v_front_porch = 4u;  out->v_sync_width = 5u;
+    out->refresh_hz = 60u; out->preferred = 1u;
+    return 1;
+}
+
+static inline int sheng_dp_check_cr(const uint8_t st[6], uint8_t lanes)
+{
+    if (!st || !lanes || lanes > 4u) return 0;
+    for (uint8_t i = 0; i < lanes; ++i) {
+        const uint8_t s = (uint8_t)((st[i / 2u] >> ((i & 1u) * 4u)) & 0x0fu);
+        if (!(s & 0x01u)) return 0;
+    }
+    return 1;
+}
+
+static inline int sheng_dp_check_eq(const uint8_t st[6], uint8_t lanes)
+{
+    if (!st || !lanes || lanes > 4u) return 0;
+    if (!(st[2] & 0x01u)) return 0; // INTERLANE_ALIGN_DONE
+    for (uint8_t i = 0; i < lanes; ++i) {
+        const uint8_t s = (uint8_t)((st[i / 2u] >> ((i & 1u) * 4u)) & 0x0fu);
+        if ((s & 0x07u) != 0x07u) return 0; // CR | EQ | SYMBOL_LOCK
+    }
+    return 1;
+}
+
+static inline void sheng_dp_adjust_levels(const uint8_t st[6], uint8_t lanes, uint8_t *v, uint8_t *p)
+{
+    if (!st || !v || !p || !lanes || lanes > 4u) return;
+    uint8_t max_v = 0u, max_p = 0u;
+    for (uint8_t i = 0; i < lanes; ++i) {
+        const uint8_t req = (uint8_t)((st[4u + i / 2u] >> ((i & 1u) * 4u)) & 0x0fu);
+        const uint8_t rv = req & 0x03u;
+        const uint8_t rp = (req >> 2) & 0x03u;
+        if (rv > max_v) max_v = rv;
+        if (rp > max_p) max_p = rp;
+    }
+    if (max_v + max_p > 3u) max_p = (uint8_t)(3u - max_v);
+    *v = max_v;
+    *p = max_p;
+}
+
+static inline int sheng_dp_calc_tu(const struct ShengDpTiming *m, uint32_t link_rate_khz,
+                                   uint8_t lanes, struct ShengDpTuParams *out)
+{
+    if (!m || !out || !m->pixel_clock_khz || !link_rate_khz || !lanes) return 0;
+    memset(out, 0, sizeof(*out));
+    const uint32_t tu_size = 64u;
+    const uint64_t pclk_bytes = (uint64_t)m->pixel_clock_khz * 3ULL;
+    const uint64_t link_bytes = (uint64_t)link_rate_khz * (uint64_t)lanes;
+    if (pclk_bytes >= link_bytes) return 0;
+
+    uint32_t valid_upper = 32u;
+    uint32_t vb2 = 0u;
+    const uint64_t num = (uint64_t)tu_size * pclk_bytes;
+    const uint32_t fl = (uint32_t)(num / link_bytes);
+    const uint64_t rem = num % link_bytes;
+    if (rem == 0ULL) {
+        valid_upper = fl ? fl : 1u;
+    } else {
+        valid_upper = (fl + 1u <= tu_size) ? (fl + 1u) : tu_size;
+        const uint32_t valid_lower = fl ? fl : 1u;
+        uint32_t best_u = 1u, best_l = 1u;
+        uint64_t best_err = ~0ULL;
+        for (uint32_t u = 1u; u <= 15u; ++u) {
+            for (uint32_t l = 1u; l <= 15u; ++l) {
+                const uint64_t lhs = (uint64_t)u * link_bytes;
+                const uint64_t rhs = (uint64_t)(u + l) * rem;
+                const uint64_t diff = (lhs >= rhs) ? (lhs - rhs) : (rhs - lhs);
+                const uint64_t err = diff / (u + l);
+                if (err < best_err) {
+                    best_err = err;
+                    best_u = u;
+                    best_l = l;
+                    if (diff == 0ULL) break;
+                }
+            }
+        }
+        vb2 = 1u | (valid_lower << 1) | (best_u << 16) | (best_l << 20);
+    }
+
+    uint32_t delay_start = (tu_size > valid_upper ? (tu_size - valid_upper) : 0u) + 8u;
+    if (delay_start < 16u) delay_start = 16u;
+    const uint64_t hblank_link = ((uint64_t)m->h_blank * link_rate_khz) / m->pixel_clock_khz;
+    if (hblank_link > 8u && delay_start > hblank_link - 4u) {
+        delay_start = (uint32_t)(hblank_link - 4u);
+    }
+
+    const uint32_t nvid = 0x8000u;
+    const uint32_t mvid = (uint32_t)(((uint64_t)m->pixel_clock_khz * nvid + (link_rate_khz / 2u)) / link_rate_khz);
+
+    out->tu_size = tu_size;
+    out->valid_upper = valid_upper;
+    out->delay_start = delay_start;
+    out->valid_boundary = (delay_start << 16) | valid_upper;
+    out->valid_boundary2 = vb2;
+    out->mvid = mvid;
+    out->nvid = nvid;
+    return 1;
 }
 
 static inline int sheng_dp_dpcd_parse(const uint8_t dpcd[16], struct ShengDpDpcdCaps *out)
@@ -635,8 +951,8 @@ static inline size_t sheng_dp_format_status(char *out, size_t cap,
     if (!out || cap == 0u || !s) return 0u;
     size_t pos = 0u;
     int n = snprintf(out + pos, cap - pos,
-                     "dp en=%u stage=%u alt=%u(%u) active=%u lanes=%u rev=%u hpd=%u pin=%u mux=%u svid=%#x\n",
-                     s->enabled, s->stage, s->alt_valid, s->alt_count, s->dp_active,
+                     "dp en=%u(lvl=%u) stage=%u alt=%u(%u) active=%u lanes=%u rev=%u hpd=%u pin=%u mux=%u svid=%#x\n",
+                     s->enabled, s->dp_level, s->stage, s->alt_valid, s->alt_count, s->dp_active,
                      s->dp_active ? (s->four_lane ? 4u : 2u) : 0u,
                      s->reverse, s->hpd_state, s->pin_assign, s->mux_ctrl, s->svid);
     if (n < 0) { out[0] = '\0'; return 0u; }
@@ -657,6 +973,23 @@ static inline size_t sheng_dp_format_status(char *out, size_t cap,
                      s->dpcd.rev, s->dpcd.max_link_rate_khz, s->dpcd.max_lanes,
                      s->dpcd.enhanced_frame, s->dpcd.tps3_supported, s->dpcd.tps4_supported,
                      s->sink_count);
+        if (n > 0) pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
+    }
+
+    if (pos + 1u < cap) {
+        n = snprintf(out + pos, cap - pos,
+                     "link trained=%u(cr=%u eq=%u v=%u p=%u) rate=%u lanes=%u map=%#x ready=%u(%#x) tpg=%u m/n=%u/%u mvid=%#x\n",
+                     s->trained, s->cr_ok, s->eq_ok, s->train_v, s->train_p,
+                     s->link_rate_khz, s->link_lanes, s->lane_map,
+                     s->mainlink_ready, s->mainlink_ready_raw, s->tpg_enabled,
+                     s->pixel_m, s->pixel_n, s->mvid);
+        if (n > 0) pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
+    }
+
+    if (pos + 1u < cap && (s->dpu_active || s->dpu_flips || s->ext_vblanks)) {
+        n = snprintf(out + pos, cap - pos,
+                     "dpu active=%u dual=%u flips=%u frames=%u vblanks=%u\n",
+                     s->dpu_active, s->dpu_dual, s->dpu_flips, s->dpu_frames, s->ext_vblanks);
         if (n > 0) pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
     }
 
