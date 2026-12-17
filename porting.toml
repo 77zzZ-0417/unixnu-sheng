@@ -864,7 +864,7 @@ result = "The ordered arm64e scene and both signed v0 packages compiled locally.
 
 [[area.evidence]]
 kind = "host"
-reference = "package/GpuPowerProbe.cpp; scripts/check-gpu-power-host.py"
+reference = "package/GpuPowerProbe.cpp"
 command = "python3 scripts/check-gpu-power-host.py"
 revision = "c5090d095923e7d5a8428c6df7c68df5ae3b04c4"
 result = "The Weather freeze code audit added a live-HFI GMU restart guard while retaining the published-service heartbeat MMIO gate. The host model passed 470 IFPC, GMU, LLCC, heartbeat, DCVS and ACD checks under ASan/UBSan. The related NativeMetal AIR v117, LRZ and Tier-2 ArgBuf changes passed their offline host tests. Hardware weather reproduction remains pending."
