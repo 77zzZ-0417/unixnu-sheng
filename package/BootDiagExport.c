@@ -808,6 +808,39 @@ static const char d_wifi_aspm[] BDE_DC = "WCN7850 PCIe ASPM L1 post-load control
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_aspm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_wifi_aspm, "I", d_wifi_aspm);
 
+extern size_t sheng_dp_format_report(char *out, size_t capacity) __attribute__((weak_import));
+extern int sheng_dp_control(int set, int value) __attribute__((weak_import));
+static int unixnu_dp_status SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_dp_format_report) return ENOTSUP;
+  const size_t capacity = 2048u;
+  char *text = IOMallocData(capacity);
+  if (!text) return ENOMEM;
+  const size_t length = sheng_dp_format_report(text, capacity);
+  const int error = SYSCTL_OUT(req, text, length);
+  IOFreeData(text, capacity);
+  return error;
+}
+static const char d_dp_status[] BDE_DC = "USB-C DisplayPort Alt-Mode status, DPCD capabilities, and EDID modes (dp=1)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_dp_status, "A", d_dp_status);
+
+static int unixnu_dp_ctrl SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_dp_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_dp_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int rc = sheng_dp_control(1, value);
+  return rc == -2 ? EINVAL : rc < 0 ? ENOTSUP : 0;
+}
+static const char d_dp_ctrl[] BDE_DC = "USB-C DisplayPort diagnostic control (1=reprobe AUX/EDID, 2=read hw regs, 3=teardown)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_dp_ctrl, "I", d_dp_ctrl);
+
 extern int sheng_fp_power_control(int set, int value) __attribute__((weak_import));
 static int unixnu_fp_power SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)

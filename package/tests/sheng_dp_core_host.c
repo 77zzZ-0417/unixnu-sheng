@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host tests for ShengDpCore.h (C11 & C++17 ASan/UBSan).
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../ShengDpCore.h"
+
+static int gChecks = 0;
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+        exit(1); \
+    } \
+    ++gChecks; \
+} while (0)
+
+static void finalize_edid_checksum(uint8_t blk[128])
+{
+    uint8_t sum = 0;
+    for (unsigned i = 0; i < 127u; ++i) sum = (uint8_t)(sum + blk[i]);
+    blk[127] = (uint8_t)(0u - sum);
+}
+
+static void encode_dtd(uint8_t d[18], uint32_t pclk_khz,
+                       uint16_t hact, uint16_t hblk, uint16_t hfp, uint16_t hsw,
+                       uint16_t vact, uint16_t vblk, uint16_t vfp, uint16_t vsw,
+                       int hneg, int vneg, int interlaced)
+{
+    memset(d, 0, 18);
+    const uint16_t p10 = (uint16_t)(pclk_khz / 10u);
+    d[0] = (uint8_t)(p10 & 0xffu);
+    d[1] = (uint8_t)(p10 >> 8);
+    d[2] = (uint8_t)(hact & 0xffu);
+    d[3] = (uint8_t)(hblk & 0xffu);
+    d[4] = (uint8_t)(((hact >> 8) & 0x0fu) << 4 | ((hblk >> 8) & 0x0fu));
+    d[5] = (uint8_t)(vact & 0xffu);
+    d[6] = (uint8_t)(vblk & 0xffu);
+    d[7] = (uint8_t)(((vact >> 8) & 0x0fu) << 4 | ((vblk >> 8) & 0x0fu));
+    d[8] = (uint8_t)(hfp & 0xffu);
+    d[9] = (uint8_t)(hsw & 0xffu);
+    d[10] = (uint8_t)(((vfp & 0x0fu) << 4) | (vsw & 0x0fu));
+    d[11] = (uint8_t)((((hfp >> 8) & 0x03u) << 6) | (((hsw >> 8) & 0x03u) << 4) |
+                      (((vfp >> 4) & 0x03u) << 2) | ((vsw >> 4) & 0x03u));
+    d[17] = (uint8_t)(0x18u | (hneg ? 0u : 0x02u) | (vneg ? 0u : 0x04u) | (interlaced ? 0x80u : 0u));
+}
+
+static void test_altmode_wire(void)
+{
+    uint8_t req[SHENG_DP_ALTMODE_REQ_BYTES];
+    CHECK(sheng_dp_altmode_encode_pan_en(req) == 24u);
+    CHECK(sheng_dp_le32(req + 0) == 32780u);
+    CHECK(sheng_dp_le32(req + 4) == 1u);
+    CHECK(sheng_dp_le32(req + 8) == 0x15u);
+    CHECK(sheng_dp_le32(req + 12) == 0x10u);
+    CHECK(sheng_dp_le32(req + 16) == 0u);
+    CHECK(sheng_dp_le32(req + 20) == 0u);
+
+    CHECK(sheng_dp_altmode_encode_pan_ack(req, 2u) == 24u);
+    CHECK(sheng_dp_le32(req + 12) == 0x11u);
+    CHECK(sheng_dp_le32(req + 16) == 2u);
+
+    // Wrong owner ignored
+    struct ShengDpAltmodeEvent ev;
+    uint8_t bad[32];
+    memset(bad, 0, sizeof(bad));
+    sheng_dp_put32(bad, 32779u);
+    CHECK(sheng_dp_altmode_decode(bad, sizeof(bad), &ev) == SHENG_DP_ALT_IGNORED);
+    CHECK(sheng_dp_altmode_decode(bad, 8u, &ev) == SHENG_DP_ALT_IGNORED);
+
+    // WRITE_REQ ack
+    uint8_t ack[16];
+    memset(ack, 0, sizeof(ack));
+    sheng_dp_put32(ack + 0, 32780u);
+    sheng_dp_put32(ack + 4, 1u);
+    sheng_dp_put32(ack + 8, 0x15u);
+    CHECK(sheng_dp_altmode_decode(ack, sizeof(ack), &ev) == SHENG_DP_ALT_ACK);
+
+    // SM8550 32-byte USBC_NOTIFY_IND: 4-lane DP Pin C, CC2 reverse, HPD=1, IRQ=0
+    uint8_t msg[32];
+    memset(msg, 0, sizeof(msg));
+    sheng_dp_put32(msg + 0, 32780u);
+    sheng_dp_put32(msg + 4, 2u);
+    sheng_dp_put32(msg + 8, ((uint32_t)0xff01u << 16) | 0x16u);
+    msg[12] = 0u;  // port 0
+    msg[13] = 1u;  // reverse (CC2)
+    msg[14] = SHENG_DP_MUX_DP4LN;
+    msg[16] = 0x12u; msg[17] = 0x34u;
+    msg[18] = 0x01u; msg[19] = 0xffu;
+    msg[20] = (uint8_t)(SHENG_DP_PIN_C | (1u << 6));
+    CHECK(sheng_dp_altmode_decode(msg, sizeof(msg), &ev) == SHENG_DP_ALT_NOTIFY);
+    CHECK(ev.svid == 0xff01u);
+    CHECK(ev.vid == 0x3412u);
+    CHECK(ev.port_idx == 0u);
+    CHECK(ev.orientation == SHENG_DP_ORI_REVERSE);
+    CHECK(ev.mux_ctrl == SHENG_DP_MUX_DP4LN);
+    CHECK(ev.pin_assign == SHENG_DP_PIN_C);
+    CHECK(ev.hpd_state == 1u);
+    CHECK(ev.hpd_irq == 0u);
+    int four_lane = -1, rev = -1;
+    CHECK(sheng_dp_altmode_is_dp_active(&ev, &four_lane, &rev) == 1);
+    CHECK(four_lane == 1 && rev == 1);
+
+    // 2-lane DP + USB3 dock (Pin D), CC1 normal, HPD=1 + IRQ=1, svid only in body
+    sheng_dp_put32(msg + 8, 0x16u);
+    msg[13] = 0u;
+    msg[14] = SHENG_DP_MUX_USB3_DP;
+    msg[20] = (uint8_t)(SHENG_DP_PIN_D | (1u << 6) | (1u << 7));
+    CHECK(sheng_dp_altmode_decode(msg, sizeof(msg), &ev) == SHENG_DP_ALT_NOTIFY);
+    CHECK(ev.svid == 0xff01u);
+    CHECK(ev.hpd_irq == 1u);
+    CHECK(sheng_dp_altmode_is_dp_active(&ev, &four_lane, &rev) == 1);
+    CHECK(four_lane == 0 && rev == 0);
+
+    // Disconnect (SVID=DP, MUX=NO_CONN)
+    msg[14] = SHENG_DP_MUX_NO_CONN;
+    msg[20] = 0u;
+    CHECK(sheng_dp_altmode_decode(msg, sizeof(msg), &ev) == SHENG_DP_ALT_NOTIFY);
+    CHECK(sheng_dp_altmode_is_dp_active(&ev, &four_lane, &rev) == 0);
+
+    // Truncated USBC_NOTIFY_IND rejected
+    CHECK(sheng_dp_altmode_decode(msg, 20u, &ev) == SHENG_DP_ALT_IGNORED);
+
+    // Legacy SC8180X notify fallback
+    uint8_t leg[24];
+    memset(leg, 0, sizeof(leg));
+    sheng_dp_put32(leg + 0, 32780u);
+    sheng_dp_put32(leg + 4, 2u);
+    sheng_dp_put32(leg + 8, 0x13u);
+    sheng_dp_put32(leg + 12, (0u) | (1u << 8) | (2u << 16) | ((uint32_t)SHENG_DP_PIN_E << 24) | (1u << 30));
+    CHECK(sheng_dp_altmode_decode(leg, sizeof(leg), &ev) == SHENG_DP_ALT_NOTIFY);
+    CHECK(ev.is_legacy == 1u && ev.svid == 0xff01u && ev.orientation == 1u && ev.hpd_state == 1u);
+    CHECK(sheng_dp_altmode_is_dp_active(&ev, &four_lane, &rev) == 1 && four_lane == 1 && rev == 1);
+}
+
+static void test_mux_planners(void)
+{
+    struct ShengDpFsaPlan fsa;
+    // Initial USB-only -> DP normal
+    sheng_dp_plan_fsa4480(1, 0, 0x98u, &fsa);
+    CHECK(fsa.need_pre_disable == 0u);
+    CHECK(fsa.sel == 0x18u);
+    CHECK(fsa.enable == 0xf8u);
+    CHECK(fsa.need_post_delay == 1u);
+
+    // DP normal -> DP reverse must pre-disable SBU first
+    sheng_dp_plan_fsa4480(1, 1, 0xf8u, &fsa);
+    CHECK(fsa.need_pre_disable == 1u);
+    CHECK(fsa.pre_enable == 0x98u);
+    CHECK(fsa.sel == 0x78u);
+    CHECK(fsa.enable == 0xf8u);
+    CHECK(fsa.need_post_delay == 1u);
+
+    // DP -> USB-only disables SBU cleanly
+    sheng_dp_plan_fsa4480(0, 0, 0xf8u, &fsa);
+    CHECK(fsa.need_pre_disable == 1u);
+    CHECK(fsa.pre_enable == 0x98u);
+    CHECK(fsa.sel == 0x18u);
+    CHECK(fsa.enable == 0x98u);
+    CHECK(fsa.need_post_delay == 0u);
+
+    // PS5169 all 4 modes x 2 orientations
+    struct ShengDpRegWrite w[3];
+    CHECK(sheng_dp_plan_ps5169(SHENG_PS5169_SAFE, 0, w) == 3u);
+    CHECK(w[0].reg == 0x40u && w[0].val == 0x80u && w[1].val == 0x02u && w[2].val == 0x00u);
+    CHECK(sheng_dp_plan_ps5169(SHENG_PS5169_USB, 0, w) == 1u && w[0].val == 0xc0u);
+    CHECK(sheng_dp_plan_ps5169(SHENG_PS5169_USB, 1, w) == 1u && w[0].val == 0xd0u);
+    CHECK(sheng_dp_plan_ps5169(SHENG_PS5169_DP4, 0, w) == 3u && w[0].val == 0xa0u && w[1].val == 0x00u && w[2].val == 0x04u);
+    CHECK(sheng_dp_plan_ps5169(SHENG_PS5169_DP4, 1, w) == 3u && w[0].val == 0xb0u);
+    CHECK(sheng_dp_plan_ps5169(SHENG_PS5169_USB_DP2, 0, w) == 3u && w[0].val == 0xe0u && w[2].val == 0x04u);
+    CHECK(sheng_dp_plan_ps5169(SHENG_PS5169_USB_DP2, 1, w) == 3u && w[0].val == 0xf0u);
+}
+
+static void test_dpcd_and_edid(void)
+{
+    uint8_t dpcd[16];
+    memset(dpcd, 0, sizeof(dpcd));
+    dpcd[0] = 0x14u; // DP 1.4
+    dpcd[1] = 0x1eu; // HBR3 8.1 Gbps
+    dpcd[2] = 0xc4u; // enhanced + TPS3 + 4 lanes
+    dpcd[3] = 0x81u; // TPS4 + downspread
+    struct ShengDpDpcdCaps caps;
+    CHECK(sheng_dp_dpcd_parse(dpcd, &caps) == 1);
+    CHECK(caps.rev == 0x14u && caps.max_link_rate_khz == 810000u && caps.max_lanes == 4u);
+    CHECK(caps.enhanced_frame == 1u && caps.tps3_supported == 1u && caps.tps4_supported == 1u && caps.downspread == 1u);
+
+    // Invalid DPCD (0 lanes or 0 rate)
+    dpcd[2] = 0x80u;
+    CHECK(sheng_dp_dpcd_parse(dpcd, &caps) == 0);
+    dpcd[2] = 0x82u; dpcd[1] = 0x00u;
+    CHECK(sheng_dp_dpcd_parse(dpcd, &caps) == 0);
+
+    // Build synthetic 256-byte EDID (Base + CEA-861 extension)
+    uint8_t edid[256];
+    memset(edid, 0, sizeof(edid));
+    static const uint8_t kMagic[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    memcpy(edid, kMagic, 8);
+    // Mfg "DEL" -> D=4, E=5, L=12 => (4<<10)|(5<<5)|12 = 0x10ac
+    edid[8] = 0x10u; edid[9] = 0xacu;
+    edid[10] = 0x56u; edid[11] = 0x41u; // prod 0x4156
+    edid[21] = 60u; edid[22] = 34u;     // 60 x 34 cm
+    // DTD 0: 3840x2160@60 (533250 kHz, hb=160, hfp=48, hsw=32, vb=62, vfp=3, vsw=5)
+    encode_dtd(edid + 54, 533250u, 3840, 160, 48, 32, 2160, 62, 3, 5, 0, 1, 0);
+    // DTD 1: interlaced 1920x1080 (must be skipped)
+    encode_dtd(edid + 72, 74250u, 1920, 280, 88, 44, 540, 22, 2, 5, 0, 0, 1);
+    // Descriptor 2: Monitor name "DELL U2723QE\n"
+    edid[90] = 0; edid[91] = 0; edid[92] = 0; edid[93] = 0xfcu; edid[94] = 0;
+    memcpy(edid + 95, "DELL U2723QE\n", 13);
+    edid[126] = 1u; // 1 extension block
+    finalize_edid_checksum(edid);
+
+    // CEA-861 block 1
+    uint8_t *cea = edid + 128;
+    cea[0] = 0x02u; cea[1] = 0x03u;
+    cea[2] = 8u;    // DTD offset = 8 (4 bytes header + 4 bytes audio data block)
+    cea[3] = 0x40u; // basic audio
+    cea[4] = (1u << 5) | 3u; // Audio Data Block, len=3
+    cea[5] = (1u << 3) | 7u; // LPCM, 8 channels
+    cea[6] = 0x07u;          // 32/44.1/48 kHz
+    cea[7] = 0x07u;
+    // Extra DTD in CEA: 2560x1440@60 (241500 kHz, hb=160, vb=41)
+    encode_dtd(cea + 8, 241500u, 2560, 160, 48, 32, 1440, 41, 3, 5, 0, 1, 0);
+    // Extra duplicate 3840x2160@60 (must deduplicate and keep preferred=1)
+    encode_dtd(cea + 26, 533250u, 3840, 160, 48, 32, 2160, 62, 3, 5, 0, 1, 0);
+    finalize_edid_checksum(cea);
+
+    struct ShengDpEdidInfo info;
+    CHECK(sheng_dp_edid_parse(edid, sizeof(edid), &info) == 1);
+    CHECK(info.valid == 1u);
+    CHECK(strcmp(info.mfg, "DEL") == 0);
+    CHECK(info.product_id == 0x4156u);
+    CHECK(info.width_cm == 60u && info.height_cm == 34u);
+    CHECK(strcmp(info.name, "DELL U2723QE") == 0);
+    CHECK(info.audio_supported == 1u && info.audio_max_ch == 8u && info.audio_lpcm_48k == 1u);
+    CHECK(info.mode_count == 2u);
+    CHECK(info.modes[0].h_active == 3840u && info.modes[0].v_active == 2160u && info.modes[0].refresh_hz == 60u && info.modes[0].preferred == 1u);
+    CHECK(info.modes[1].h_active == 2560u && info.modes[1].v_active == 1440u && info.modes[1].refresh_hz == 60u && info.modes[1].preferred == 0u);
+
+    // Corrupt base checksum rejected
+    edid[127] ^= 1u;
+    CHECK(sheng_dp_edid_parse(edid, sizeof(edid), &info) == 0);
+    CHECK(info.valid == 0u);
+    edid[127] ^= 1u;
+
+    // Valid base block with 0 DTDs falls back to 1080p60
+    memset(edid + 54, 0, 72);
+    edid[126] = 0u;
+    finalize_edid_checksum(edid);
+    CHECK(sheng_dp_edid_parse(edid, 128u, &info) == 1);
+    CHECK(info.mode_count == 1u && info.modes[0].h_active == 1920u && info.modes[0].v_active == 1080u && info.modes[0].refresh_hz == 60u);
+
+    // Formatter truncation safety
+    struct ShengDpStatusSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.enabled = 1u; snap.stage = 5u; snap.alt_valid = 1u; snap.dp_active = 1u;
+    snap.four_lane = 1u; snap.hpd_state = 1u; snap.svid = 0xff01u;
+    snap.edid = info;
+    snap.edid_bytes = 128u;
+    char full[1024];
+    const size_t n = sheng_dp_format_status(full, sizeof(full), &snap);
+    CHECK(n > 0u && n < sizeof(full));
+    CHECK(strstr(full, "mode[0] 1920x1080@60") != NULL);
+    char tiny[24];
+    const size_t nt = sheng_dp_format_status(tiny, sizeof(tiny), &snap);
+    CHECK(nt < sizeof(tiny) && tiny[sizeof(tiny) - 1] == '\0');
+}
+
+int main(void)
+{
+    test_altmode_wire();
+    test_mux_planners();
+    test_dpcd_and_edid();
+    printf("PASS sheng_dp_core_host (%d checks)\n", gChecks);
+    return 0;
+}

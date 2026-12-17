@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Host ASan/UBSan and wiring checks for ShengDp (Phase 1 USB-C DisplayPort Alt-Mode)."""
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = ROOT / 'kits/sheng' if (ROOT / 'kits/sheng').is_dir() else ROOT / 'package'
+
+with tempfile.TemporaryDirectory(prefix='sheng-dp-host-') as tmp:
+    tmp_path = Path(tmp)
+    for compiler, extra_flags, name in (
+        ('cc', ['-std=c11'], 'sheng-dp-core-c'),
+        ('c++', ['-x', 'c++', '-std=c++17'], 'sheng-dp-core-cxx'),
+    ):
+        exe = tmp_path / name
+        build = subprocess.run(
+            [compiler, *extra_flags, '-Wall', '-Wextra', '-Werror', '-O1', '-g',
+             '-fsanitize=address,undefined', str(PACKAGE / 'tests/sheng_dp_core_host.c'),
+             '-o', str(exe)],
+            capture_output=True, text=True)
+        if build.returncode != 0:
+            sys.stderr.write(build.stderr)
+            raise SystemExit(f'FAIL: sheng dp host tests ({compiler} build)')
+        res = subprocess.run([str(exe)], capture_output=True, text=True)
+        sys.stderr.write(res.stderr)
+        if res.returncode != 0:
+            raise SystemExit(f'FAIL: sheng dp host tests ({compiler} run)')
+        print(f'{compiler}: {res.stdout.strip()}')
+
+# Verify Phase 1 wiring and safety invariants across board files.
+dp_src = (PACKAGE / 'ShengDp.cpp').read_text()
+for marker in (
+    'PE_parse_boot_argn("dp"',
+    'SHENG_DP_RO_CONST',
+    'SHENG_GCC_USB3_COM_AUX_OFF',
+    'SHENG_DP_MMIO_BASE',
+    'SHENG_DISPCC_DPTX0_AUX_CBCR',
+    'wr32(ahb, SHENG_DP_INTR_STATUS, 0u)',
+    'wr32(aux, SHENG_DP_HPD_INT_MASK, 0u)',
+    'sheng_i2c_hub2_xfer',
+    'qcom_ps5169_set_mode',
+    'qcom_qmp_set_dp_mode',
+    'sheng_dp_altmode_start',
+    'sheng_dp_altmode_receive',
+):
+    if marker not in dp_src:
+        raise SystemExit(f'FAIL: ShengDp.cpp missing {marker!r}')
+
+bat_src = (PACKAGE / 'ShengBattery.cpp').read_text()
+for marker in ('sheng_dp_altmode_start', 'sheng_dp_altmode_receive', '32780u'):
+    if marker not in bat_src:
+        raise SystemExit(f'FAIL: ShengBattery.cpp missing {marker!r}')
+
+bl_src = (PACKAGE / 'AppleARMBacklight.cpp').read_text()
+for marker in ('sheng_i2c_hub2_xfer', 'addr == kAddress', 'hub2XferAction', 'loop->runAction'):
+    if marker not in bl_src:
+        raise SystemExit(f'FAIL: AppleARMBacklight.cpp missing {marker!r}')
+
+ldp_src = (PACKAGE / 'LegacyDisplayProbe.cpp').read_text()
+if 'sheng_dp_probe' not in ldp_src:
+    raise SystemExit('FAIL: LegacyDisplayProbe.cpp missing sheng_dp_probe')
+
+bde_src = (PACKAGE / 'BootDiagExport.c').read_text()
+for marker in ('unixnu_dp_status', 'unixnu_dp_ctrl', 'd_dp_status[] BDE_DC', 'd_dp_ctrl[] BDE_DC'):
+    if marker not in bde_src:
+        raise SystemExit(f'FAIL: BootDiagExport.c missing {marker!r}')
+
+dwc3_path = ROOT / 'drivers/QcomDwc3/QcomDwc3.cpp'
+if dwc3_path.is_file():
+    dwc3_src = dwc3_path.read_text()
+    for marker in ('qcom_ps5169_set_mode', 'qcom_qmp_set_dp_mode', 'gPhyMuxLock', 'gDpModeActive'):
+        if marker not in dwc3_src:
+            raise SystemExit(f'FAIL: QcomDwc3.cpp missing {marker!r}')
+
+print('PASS: sheng USB-C DP Phase 1 host tests and wiring invariants')
