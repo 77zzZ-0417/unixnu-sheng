@@ -21,6 +21,7 @@
 #include <libkern/c++/OSSharedPtr.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include "AppsSmmuLock.h"
 #include <string.h>
@@ -854,18 +855,18 @@ bool dspReady() {
 
 bool setupShared() {
     const IOOptionBits shared = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
-    gAudio.control = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared, 4096, 4096), OSNoRetain);
-    gAudio.outRing = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared,
-        kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2, 4096), OSNoRetain);
-    gAudio.inRing = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared,
-        kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2, 4096), OSNoRetain);
+    const vm_size_t outBytes = round_page(static_cast<vm_size_t>(kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2));
+    const vm_size_t inBytes = round_page(static_cast<vm_size_t>(kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2));
+    gAudio.control = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared, PAGE_SIZE, PAGE_SIZE), OSNoRetain);
+    gAudio.outRing = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared, outBytes, PAGE_SIZE), OSNoRetain);
+    gAudio.inRing = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared, inBytes, PAGE_SIZE), OSNoRetain);
     if (!gAudio.control || !gAudio.outRing || !gAudio.inRing) return false;
     gAudio.ctl = static_cast<ShengAudioControl *>(gAudio.control->getBytesNoCopy());
     gAudio.out = static_cast<int16_t *>(gAudio.outRing->getBytesNoCopy());
     gAudio.in = static_cast<int16_t *>(gAudio.inRing->getBytesNoCopy());
-    memset(gAudio.ctl, 0, 4096);
-    memset(gAudio.out, 0, kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2);
-    memset(gAudio.inRing->getBytesNoCopy(), 0, kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2);
+    memset(gAudio.ctl, 0, PAGE_SIZE);
+    memset(gAudio.out, 0, outBytes);
+    memset(gAudio.inRing->getBytesNoCopy(), 0, inBytes);
     mach_timebase_info_data_t tb;
     clock_timebase_info(&tb);
     ShengAudioControl *c = gAudio.ctl;

@@ -95,7 +95,10 @@ binary.chmod(0o755)
 entitlements = out / "entitlements.plist"
 # iOS puts a daemon without this entitlement in a container; macOS has no containers for root daemons.
 entitlements.write_bytes(plistlib.dumps({} if macos else {"com.apple.private.security.no-container": True}))
-subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", "--identifier",
+codesign_pagesize = os.environ.get("UNIXNU_CODESIGN_PAGESIZE", "16384")
+if codesign_pagesize not in ("4096", "16384"):
+    raise SystemExit(f"UNIXNU_CODESIGN_PAGESIZE must be 4096 or 16384, got {codesign_pagesize!r}")
+subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", codesign_pagesize, "--identifier",
     "org.unixnu.wifi.supplicant", "--entitlements", entitlements, binary], check=True)
 subprocess.run(["codesign", "--verify", "--strict", binary], check=True)
 detail = subprocess.run(["codesign", "--display", "--verbose=4", binary], check=True,

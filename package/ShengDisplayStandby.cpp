@@ -16,6 +16,7 @@
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <mach/mach_time.h>
+#include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "ShengDisplayStandby.h"
@@ -148,16 +149,17 @@ uint64_t elapsedUs(uint64_t startAbs) {
     return ns / 1000ull;
 }
 
-// Dedicated 4 KiB low-DRAM page inside the UEFI conventional gap 0xCCF80000..0xD8000000 right above
-// AudioProbe's 64 KiB kLowBuffer (0xd0000000..0xd000ffff), reserved in board.toml owned_memory_outside_reserved
-// and 1:1 identity-mapped in the MDSS SMMU (dpuEnable l1[3] = 0xc0000000) as well as SMMU bypass.
+// Dedicated low-DRAM page (16 KiB-reserved on 16K kernels, 4 KiB on 4K) inside the UEFI conventional gap
+// 0xCCF80000..0xD8000000 right above AudioProbe's 64 KiB kLowBuffer (0xd0000000..0xd000ffff), reserved in
+// board.toml owned_memory_outside_reserved ("0xd0000000:0x14000") and 1:1 identity-mapped in the MDSS SMMU
+// (dpuEnable l1[3] = 0xc0000000) as well as SMMU bypass.
 constexpr uint64_t kLowCmdDmaPa = 0xd0010000ULL;
 
 bool allocateDmaBuffer(StandbyState *st) {
     uint64_t lowPa = kLowCmdDmaPa;
     PE_parse_boot_argn("disp-standby-pa", &lowPa, sizeof lowPa);
-    if (lowPa != 0 && sheng_disp_dma_pa_valid(lowPa, 4096u) &&
-        mapRegion(st->dmaRegion, lowPa, 4096u, kIOMapWriteCombineCache)) {
+    if (lowPa != 0 && (lowPa & PAGE_MASK) == 0 && sheng_disp_dma_pa_valid(lowPa, PAGE_SIZE) &&
+        mapRegion(st->dmaRegion, lowPa, PAGE_SIZE, kIOMapWriteCombineCache)) {
         void *va = reinterpret_cast<void *>(st->dmaRegion.va);
         bzero(va, 64u);
         cleanDmaLine(va);
@@ -169,8 +171,8 @@ bool allocateDmaBuffer(StandbyState *st) {
     IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task,
         static_cast<IOOptionBits>(kIODirectionOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-        4096u,
-        0xffffffffULL & ~UINT64_C(4095));
+        PAGE_SIZE,
+        0xffffffffULL & ~static_cast<uint64_t>(PAGE_MASK));
     if (!desc) return false;
     if (desc->prepare(kIODirectionOut) != kIOReturnSuccess) {
         desc->release();
@@ -179,12 +181,12 @@ bool allocateDmaBuffer(StandbyState *st) {
     IOByteCount segLen = 0;
     const addr64_t pa = desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
     void *va = desc->getBytesNoCopy();
-    if (!va || segLen < 4096u || !sheng_disp_dma_pa_valid(pa, 4096u)) {
+    if (!va || segLen < PAGE_SIZE || !sheng_disp_dma_pa_valid(pa, PAGE_SIZE)) {
         desc->complete(kIODirectionOut);
         desc->release();
         return false;
     }
-    bzero(va, 4096u);
+    bzero(va, PAGE_SIZE);
     cleanDmaLine(va);
     st->dmaDesc = desc;
     st->dmaBuf = static_cast<uint32_t *>(va);

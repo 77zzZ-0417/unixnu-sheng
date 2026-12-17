@@ -7,6 +7,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/sched.h>
+#include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include "BootResetCore.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -61,21 +62,41 @@ void boot_reset_install_platform(void) {
 
 // ml_io_map hands out permanent mappings (io_submap, KMA_PERMANENT) that ml_io_unmap cannot free: its kmem_free on kernel_map panics with the
 // map lock held (int-105 hung launchd that way). Mappings that are unmapped again must be unmappable ones (flags 7 = VM_WIMG_IO).
+// Align base and size to CPU PAGE_SIZE so ml_io_unmap always receives a page-aligned address and length on both 4K and 16K kernels,
+// while preserving the exact MMIO sub-page offset (e.g. SpmiCnfg = 0xc42d000).
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
-static volatile uint32_t *map(uint64_t phys, uint64_t size) {return (volatile uint32_t *)ml_io_map_unmappable((vm_offset_t)phys, (vm_size_t)size, 7);}
+struct reset_map_region {
+  vm_offset_t base;
+  vm_size_t size;
+};
+static volatile uint32_t *map_region(uint64_t phys, uint64_t size, struct reset_map_region *r) {
+  const uint64_t off = phys & (uint64_t)PAGE_MASK;
+  const vm_offset_t pa = (vm_offset_t)(phys - off);
+  const vm_size_t map_size = (vm_size_t)round_page((vm_size_t)(off + size));
+  const vm_offset_t va = ml_io_map_unmappable(pa, map_size, 7);
+  if (!va) return NULL;
+  r->base = va;
+  r->size = map_size;
+  return (volatile uint32_t *)(va + (vm_offset_t)off);
+}
+static void unmap_region(struct reset_map_region *r) {
+  if (r->base) ml_io_unmap(r->base, r->size);
+  r->base = 0;
+  r->size = 0;
+}
 
 struct reset_maps {
   struct br_arbiter a;
   struct br_found f;
   volatile uint32_t *obs, *chn;
-  uint64_t obs_size, chn_size;
+  struct reset_map_region core_map, cnfg_map, obs_map, chn_map;
   int find;   // br_find's result, -1 before it ran
 };
 static void unmap_all(struct reset_maps *m) {
-  if (m->a.core) ml_io_unmap((vm_offset_t)m->a.core, SpmiCoreSize);
-  if (m->a.cnfg) ml_io_unmap((vm_offset_t)m->a.cnfg, SpmiCnfgSize);
-  if (m->obs) ml_io_unmap((vm_offset_t)m->obs, (vm_size_t)m->obs_size);
-  if (m->chn) ml_io_unmap((vm_offset_t)m->chn, (vm_size_t)m->chn_size);
+  unmap_region(&m->core_map);
+  unmap_region(&m->cnfg_map);
+  unmap_region(&m->obs_map);
+  unmap_region(&m->chn_map);
   memset(m, 0, sizeof *m);
 }
 // Maps the arbiter, finds the SDAM's APID and maps its observer (and, when asked, read/write) channels. 0 = ready.
@@ -83,17 +104,17 @@ static int open_maps(struct reset_maps *m, int want_write) {
   memset(m, 0, sizeof *m);
   m->find = -1;
   m->a.ee = 0;   // qcom,ee = <0>
-  m->a.core = map(SpmiCore, SpmiCoreSize);
-  m->a.cnfg = map(SpmiCnfg, SpmiCnfgSize);
+  m->a.core = map_region(SpmiCore, SpmiCoreSize, &m->core_map);
+  m->a.cnfg = map_region(SpmiCnfg, SpmiCnfgSize, &m->cnfg_map);
   if (!m->a.core || !m->a.cnfg) return 1;
   m->find = br_find(&m->a, &m->f);
   if (m->find) return 2;
-  m->obs_size = ((uint64_t)BR_OBS_APID_STRIDE * ((uint64_t)m->f.apid + 1) + 0xfff) & ~0xfffull;
-  m->obs = map(SpmiObsrvr, m->obs_size);
+  const uint64_t obs_size = ((uint64_t)BR_OBS_APID_STRIDE * ((uint64_t)m->f.apid + 1) + 0xfff) & ~0xfffull;
+  m->obs = map_region(SpmiObsrvr, obs_size, &m->obs_map);
   if (!m->obs) return 3;
   if (want_write) {
-    m->chn_size = (uint64_t)BR_CHNL_APID_STRIDE * ((uint64_t)m->f.apid + 1);
-    m->chn = map(SpmiChnls, m->chn_size);
+    const uint64_t chn_size = (uint64_t)BR_CHNL_APID_STRIDE * ((uint64_t)m->f.apid + 1);
+    m->chn = map_region(SpmiChnls, chn_size, &m->chn_map);
     if (!m->chn) return 4;
   }
   return 0;

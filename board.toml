@@ -216,6 +216,9 @@ ramdisk_max_bytes = 199229440
 # OSDynamicCast, and they bring Skywalk, RTBuddy and more: left out, that cast finds nothing.
 "roots" = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOHIDEventDriver", "com.apple.iokit.IOUSBDeviceFamily", "com.apple.driver.AppleUSBXDCI", "com.apple.driver.AppleUSBDeviceMux", "com.apple.iokit.IOUSBHostFamily", "com.apple.driver.usb.AppleUSBXHCI", "com.apple.driver.usb.AppleUSBHub", "com.apple.driver.usb.AppleUSBHostCompositeDevice", "com.apple.driver.usb.IOUSBHostHIDDevice", "com.apple.iokit.IOUSBMassStorageDriver", "com.apple.iokit.IOSCSIArchitectureModelFamily", "com.apple.iokit.IOSCSIBlockCommandsDevice", "!com.apple.driver.AppleOnboardSerial", "!com.apple.driver.AppleSMC"]
 
+["os_overrides"."macos-27.3-26C5035r"."arch"]
+"page_size" = 16384
+
 ["os_overrides"."macos-27.3-26C5035r"."kernel"]
 # 12 GiB unit (local): the defconfig and the source storage step with the macOS policies are named here as well, as in the
 # table this branch restored (0ae7ceb), so the macOS kernel never takes the iPadOS root policies. component:ShengUfs builds
@@ -248,13 +251,12 @@ ramdisk_max_bytes = 199229440
 # starts a thread that polls every 16 ms. armcpu-edge=1 builds the scheduler's two-cluster matrix, so an idle P
 # core takes waiting E work. boot-payload-release=1 returns the GPU addon blob and the packed seed to the VM once they are
 # installed. timebase-user=1 lets userspace read the scaled timebase itself instead of trapping for every read.
-# cs-lazy=1 authenticates a 16 KiB signed block when one of its pages is first used instead of reading every image whole when
-# its signature is added (about 30 s of every boot for the dyld shared cache).
+# cs-lazy=1 authenticates a 16 KiB signed block on 4K builds when one of its pages is first used (omitted on native 16K builds).
 # keyboard-lone=1 takes a single touchpad contact as the finger although the controller gives it no confidence (it does
 # so for the first seconds of use on macOS). thermal=1 logs the SoC temperatures beside the firmware's frequency limit, and thermal-level=1 gives
 # macOS its thermal pressure level from them (the service thermalmonitord reads). board-clock=7 runs the calendar from the
 # PMIC counter plus the offset stored in the PMIC, and stores it when the system sets the time.
-# vm_compression_limit=655360 caps the in-core compressor pool at 2.5 GiB (the value counts 4 KiB pages), keeping kernel VA
+# vm_compression_limit=163840 caps the in-core compressor pool at 2.5 GiB (the value counts 16 KiB pages), keeping kernel VA
 # bounded while allowing heavy multi-app workloads to spill smoothly into Data-volume swap after ~2 GiB of compressed data.
 # ci-mps=0 makes the Metal plugin set CI_ENABLE_MPS=0 unless the environment already sets it, so Core Image blurs with its own
 # Metal kernels instead of MetalPerformanceShaders. With its half-float working format, Core Image has handed
@@ -263,7 +265,7 @@ ramdisk_max_bytes = 199229440
 # 12 GiB unit (local): autoreset is left out here for the persistent desktop of reports/macos-unattended-desktop.md (autoreset=0
 # with uefi-watchdog=1, the kernel feeds the firmware's watchdog without a return deadline), and the unit does not drop
 # into fastboot, where it does not charge, after two hours. A timed run passes autoreset with --kernel-arg.
-"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "touch-pen=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "no-lc=1", "vsync=120", "usb=1", "adsp=2", "audio=4", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "uefi-watchdog=1", "vm_compression_limit=655360", "ci-mps=0", "fingerprint=1"]
+"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "touch-pen=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "no-lc=1", "vsync=120", "usb=1", "adsp=2", "audio=4", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "uefi-watchdog=1", "vm_compression_limit=163840", "ci-mps=0", "fingerprint=1"]
 
 # WindowServer presents 8-bit BGRA, which the display pipes scan out directly, instead of half float converted by the GPU each frame:
 # QuartzCore's IOMFBDisplay::framebuffer_pixel_format (26C5035r, dyld_shared_cache_arm64e.03 file offset 0x5de1134) keeps 'RGhA' on
@@ -330,10 +332,11 @@ ramdisk_max_bytes = 199229440
 # The second range keeps all of bank 1 out, for two reasons: adopting bank 1 memory has frozen or flickered on this unit
 # and the kernel adopts nothing at all when the runs it is given span more than 4 GiB, which they would
 # with bank 1 among them. So the kernel adopts the low bank only. The first range is the audio driver's DSP buffer at a
-# fixed 32-bit address (package/AudioProbe.cpp kLowBuffer, 64 KiB). The table has the 16 ranges the kernel reads. The GPU
+# fixed 32-bit address (package/AudioProbe.cpp kLowBuffer, 64 KiB, 0xd0000000..0xd000ffff) plus ShengDisplayStandby's
+# 16 KiB-aligned low-DRAM command DMA page (0xd0010000..0xd0013fff). The table has the 16 ranges the kernel reads. The GPU
 # pool stays off (gpu-pool=0).
 "owned_memory_outside_ranges" = 16
-"owned_memory_outside_reserved" = ["0xd0000000:0x11000", "0x880000000:0x280000000"]
+"owned_memory_outside_reserved" = ["0xd0000000:0x14000", "0x880000000:0x280000000"]
 
 ["os_overrides"."macos-27.3-26C5035r"."payload"."runtime"]
 # Requires UniXNU PR #347 (fingerprint) and PR #340 (focus_pen) runtime integration.

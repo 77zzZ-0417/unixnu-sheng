@@ -11,6 +11,7 @@ audio server plug-in headers; the macOS SDK's CoreAudio headers declare the same
 A macOS target makes a macOS bundle (Contents/Info.plist, Contents/MacOS/ShengAudio) with the macOS SDK, for the audio server's
 own driver directory /Library/Audio/Plug-Ins/HAL."""
 import json
+import os
 import plistlib
 import re
 import shutil
@@ -49,7 +50,10 @@ if macos:
     (contents / 'Info.plist').write_bytes(plistlib.dumps(info))
 else:
     shutil.copy(ROOT / 'hal/Info.plist', bundle / 'Info.plist')
-subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.unixnu.sheng.audio', str(bundle)], check=True)
+codesign_pagesize = os.environ.get('UNIXNU_CODESIGN_PAGESIZE', '16384')
+if codesign_pagesize not in ('4096', '16384'):
+    raise SystemExit(f'UNIXNU_CODESIGN_PAGESIZE must be 4096 or 16384, got {codesign_pagesize!r}')
+subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', codesign_pagesize, '--identifier', 'org.unixnu.sheng.audio', str(bundle)], check=True)
 subprocess.run(['codesign', '--verify', '--strict', str(bundle)], check=True)
 detail = subprocess.run(['codesign', '--display', '--verbose=4', str(bundle)], capture_output=True, text=True, check=True).stderr
 cdhash = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M).group(1)

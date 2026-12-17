@@ -18,7 +18,7 @@ in the shared region pager (native-4k-shared-region-slide.patch).
 Not run on hardware.
 --- a/osfmk/vm/vm_dyld_pager.c
 +++ b/osfmk/vm/vm_dyld_pager.c
-@@ -1330,8 +1330,32 @@
+@@ -1384,8 +1384,32 @@
  			uint32_t part = (uint32_t)((page_off - base_off) / PAGE_SIZE);
  			uint64_t base_userVA = userVA - (uint64_t)(page_off - base_off);
  
@@ -52,14 +52,16 @@ Not run on hardware.
  			retval = KERN_SUCCESS;
  			for (i = 0; i < mwli_page_size / PAGE_SIZE; ++i) {
  				if (i == part) {
-@@ -1362,6 +1386,11 @@
+@@ -1417,6 +1441,13 @@
  			}
  		}
  
++#if !defined(__ARM_16K_PG__)
 +		if (src_page == VM_PAGE_NULL) {
 +			/* a fixup page larger than a page: its source page is already released (above) */
 +			continue;
 +		}
++#endif
 +
  		assert(VM_PAGE_OBJECT(src_page) == src_page_object);
  		assert(src_page->vmp_busy);

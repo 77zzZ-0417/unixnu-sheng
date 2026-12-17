@@ -358,6 +358,7 @@ support.write_text('''// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <mach/vm_param.h>
 extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 extern "C" OSObject *native_legacy_surface_create(OSObject *,void *,OSDictionary *);
 extern "C" IOReturn native_legacy_surface_allocate(OSObject *);
@@ -367,7 +368,7 @@ extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surfa
 extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_t width,uint32_t height) {
     if(!root || !width || !height || width>16384 || height>16384)return nullptr;
     const uint64_t stride=(uint64_t(width)*4+127)&~uint64_t(127);
-    const uint64_t bytes=(stride*height+4095)&~uint64_t(4095);
+    const uint64_t bytes=round_page(stride*height);
     OSDictionary *properties=OSDictionary::withCapacity(6);
     if(!properties)return nullptr;
     const char *keys[]={"IOSurfaceWidth","IOSurfaceHeight","IOSurfaceBytesPerRow",

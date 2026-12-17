@@ -2729,18 +2729,25 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     }
   }
   // DRAM outside the kernel's window that became VM memory: pages adopted, and pages left alone after a refused load.
+  const unsigned ps = (&page_shift && page_shift >= 12 && page_shift <= 16) ? (unsigned)page_shift : 12u;
+  const unsigned sh = 20u - ps;
   if (&ml_outside_memory_pages && &ml_outside_memory_refused) {
     char row[100];
-    snprintf(row, sizeof row, "[memory outside] adopted %u pages (%u MiB), left %u pages", ml_outside_memory_pages,
-             ml_outside_memory_pages >> 8, ml_outside_memory_refused);
+    static const char outside_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
+      "[memory outside] adopted %u pages (%u MiB), left %u pages";
+    snprintf(row, sizeof row, outside_fmt, ml_outside_memory_pages,
+             ml_outside_memory_pages >> sh, ml_outside_memory_refused);
     at = put(out, at, cap, row, sizeof row);
   }
-  // System physical RAM and VM page counters (M6.0 RAM verification + M6.2-M6.4 wired memory tracking).
+  // System physical RAM, active CPU translation granule, and VM page counters (M6.0 RAM verification + M6.2-M6.4 wired tracking).
   if (&max_mem && &sane_size && &vm_page_wire_count && &vm_page_free_count) {
-    char row[200];
+    char row[240];
     static const char mem_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
-      "[mem] max=%lluMiB actual=%lluMiB sane=%lluMiB | wire=%u(%uMiB) active=%u(%uMiB) inactive=%u(%uMiB) free=%u(%uMiB)";
-    const unsigned sh = (&page_shift && page_shift >= 12 && page_shift <= 16) ? (20u - (unsigned)page_shift) : 8u;
+      "[mem] max=%lluMiB actual=%lluMiB sane=%lluMiB | page=%uK tcr=%llx(tg0=%u tg1=%u) | wire=%u(%uMiB) active=%u(%uMiB) inactive=%u(%uMiB) free=%u(%uMiB)";
+    uint64_t tcr = 0;
+    __asm__ volatile("mrs %0, tcr_el1" : "=r"(tcr));
+    const unsigned tg0 = (unsigned)((tcr >> 14) & 3u);
+    const unsigned tg1 = (unsigned)((tcr >> 30) & 3u);
     const unsigned int wire = vm_page_wire_count;
     const unsigned int free_p = vm_page_free_count;
     const unsigned int act = &vm_page_active_count ? vm_page_active_count : 0;
@@ -2749,6 +2756,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     snprintf(row, sizeof row, mem_fmt,
              (unsigned long long)(max_mem >> 20), (unsigned long long)(m_act >> 20),
              (unsigned long long)(sane_size >> 20),
+             1u << (ps - 10u), (unsigned long long)tcr, tg0, tg1,
              wire, wire >> sh, act, act >> sh, inact, inact >> sh, free_p, free_p >> sh);
     at = put(out, at, cap, row, sizeof row);
   }

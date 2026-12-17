@@ -619,13 +619,17 @@ diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
 index 930dac3..ab2489f 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
-@@ -2575,8 +2575,9 @@ map_with_linking_np(
+@@ -2575,8 +2575,13 @@ map_with_linking_np(
  	}
  
  	/* some older devs have s/w page size > h/w page size, no need to support them */
 -	if (info_hdr->mwli_page_size != PAGE_SIZE) {
 -		/* no printf, since this is expected on some devices */
++#if !defined(__ARM_16K_PG__)
 +	if (info_hdr->mwli_page_size != PAGE_SIZE && info_hdr->mwli_page_size != (4 * PAGE_SIZE)) {
++#else
++	if (info_hdr->mwli_page_size != PAGE_SIZE) {
++#endif
 +		printf("%s: [%d(%s)]: mwli_page_size(0x%x) != PAGE_SIZE(0x%lx) -- MWL rejected\n",
 +		    __func__, proc_getpid(p), p->p_comm, info_hdr->mwli_page_size, (unsigned long)PAGE_SIZE);
  		kr = KERN_INVALID_ARGUMENT;
@@ -846,7 +850,7 @@ index 9760c9c..2eadcf0 100644
  const struct page_table_attr * const native_pt_attr = &pmap_pt_attr_4k;
  #endif /* !__ARM_16K_PG__ */
  
-+#if T0SZ_USER != T0SZ_BOOT
++#if !defined(__ARM_16K_PG__) && (T0SZ_USER != T0SZ_BOOT)
 +/* User pmaps: the 4K layout with a TTBR0 root at T0SZ_USER (L0 for a 47-bit range). */
 +const struct page_table_attr pmap_pt_attr_4k_user = {
 +	.pta_level_info = pmap_table_level_info_4k,
@@ -888,7 +892,7 @@ index 9760c9c..2eadcf0 100644
 +		flush_core_tlb();
 +	}
 +}
-+#endif /* T0SZ_USER != T0SZ_BOOT */
++#endif /* !defined(__ARM_16K_PG__) && (T0SZ_USER != T0SZ_BOOT) */
 +
  
  #if DEVELOPMENT || DEBUG
@@ -937,12 +941,12 @@ index 9760c9c..2eadcf0 100644
  
  
  	if (pmap != kernel_pmap) {
-+#if T0SZ_USER != T0SZ_BOOT
++#if !defined(__ARM_16K_PG__) && (T0SZ_USER != T0SZ_BOOT)
 +		if (__improbable(get_tcr() != pmap_user_tcr(get_tcr()))) {
 +			set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
 +			pmap_apply_user_tcr();
 +		}
-+#endif /* T0SZ_USER != T0SZ_BOOT */
++#endif /* !defined(__ARM_16K_PG__) && (T0SZ_USER != T0SZ_BOOT) */
  		set_mmu_ttb((pmap->ttep & TTBR_BADDR_MASK) | (((uint64_t)pmap->hw_asid) << TTBR_ASID_SHIFT));
  	} else if (!pmap_user_ttb_is_clear()) {
  		pmap_clear_user_ttb_internal();
@@ -950,9 +954,9 @@ index 9760c9c..2eadcf0 100644
  pmap_clear_user_ttb_internal(void)
  {
  	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
-+#if T0SZ_USER != T0SZ_BOOT
++#if !defined(__ARM_16K_PG__) && (T0SZ_USER != T0SZ_BOOT)
 +	pmap_apply_user_tcr();
-+#endif /* T0SZ_USER != T0SZ_BOOT */
++#endif /* !defined(__ARM_16K_PG__) && (T0SZ_USER != T0SZ_BOOT) */
  }
  
  void
@@ -1065,7 +1069,7 @@ index 0c6ba7c..9b9da2b 100644
  extern void set_mmu_ttb_alternate(uint64_t);
  extern uint64_t get_tcr(void);
  extern void set_tcr(uint64_t);
-+#if T0SZ_USER != T0SZ_BOOT
++#if !defined(__ARM_16K_PG__) && (T0SZ_USER != T0SZ_BOOT)
 +extern void pmap_apply_user_tcr(void);
 +#endif
  extern uint64_t pmap_get_arm64_prot(pmap_t, vm_offset_t);
@@ -1079,7 +1083,7 @@ index fc64830..dd93d91 100644
  
  #else /* ARM_PARAMETERIZED_PMAP */
  
-+#if T0SZ_USER != T0SZ_BOOT
++#if !defined(__ARM_16K_PG__) && (T0SZ_USER != T0SZ_BOOT)
 +/* User pmaps use a wider TTBR0 range than the kernel's TTBR1 (see T0SZ_USER). */
 +extern const struct page_table_attr * const native_user_pt_attr;
 +#define pmap_get_pt_attr(pmap) ((pmap)->type == PMAP_TYPE_KERNEL ? native_pt_attr : native_user_pt_attr)
@@ -1098,7 +1102,7 @@ index 01ab93b..f2e883b 100644
  #endif
  
  	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
-+#if T0SZ_USER != T0SZ_BOOT
++#if !defined(__ARM_16K_PG__) && (T0SZ_USER != T0SZ_BOOT)
 +	pmap_apply_user_tcr();
 +#endif
  
@@ -1227,14 +1231,14 @@ index 51fdc9d..8f83d0a 100644
  
 +#define TCR_EPD0_DISABLE        (1ULL << 7)
 +
-+#if T0SZ_USER != T0SZ_BOOT
++#if !defined(__ARM_16K_PG__) && (T0SZ_USER != T0SZ_BOOT)
 +/*
 + * TCR once a CPU runs at kernel addresses: TTBR0 already has its final size, so every pointer
 + * signed from then on (NULL included, it is a TTBR0-range value) carries its PAC at the final
 + * position. TTBR0 walks stay off until it holds a T0SZ_USER-format table.
 + */
 +#define TCR_EL1_KVA_ENTRY ((TCR_EL1_BOOT & ~(TCR_TSZ_MASK << TCR_T0SZ_SHIFT)) | (T0SZ_USER << TCR_T0SZ_SHIFT) | TCR_EPD0_DISABLE)
-+#endif /* T0SZ_USER != T0SZ_BOOT */
++#endif /* !defined(__ARM_16K_PG__) && (T0SZ_USER != T0SZ_BOOT) */
 +
  /*
   * Bit 55 of the VA is used to select which TTBR to use during a translation table walk.
@@ -1297,14 +1301,14 @@ index ad43956..05d38d6 100644
  	 */
  
  
-+#if T0SZ_USER != T0SZ_BOOT
++#if !defined(__ARM_16K_PG__) && (T0SZ_USER != T0SZ_BOOT)
 +	MOV64	x1, TCR_EL1_KVA_ENTRY
 +	MSR_TCR_EL1_X1
 +	isb		sy
 +	tlbi	vmalle1
 +	dsb		ish
 +	isb		sy
-+#endif /* T0SZ_USER != T0SZ_BOOT */
++#endif /* !defined(__ARM_16K_PG__) && (T0SZ_USER != T0SZ_BOOT) */
 +
  	mov		x19, lr
  	// Convert CPU data PA to VA and set as first argument
@@ -1547,17 +1551,21 @@ index 1111ccf..069db94 100644
  static void
  stack_init(void)
  {
-@@ -173,8 +180,14 @@ stack_init(void)
+@@ -173,8 +180,18 @@ stack_init(void)
  		    (void *) kernel_stack_size, PAGE_SIZE);
  	}
  
 -	stack_addr_mask = roundup_pow2(kernel_stack_size) - 1;
++#if !defined(__ARM_16K_PG__)
 +	/*
 +	 * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:
 +	 * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask
 +	 * never comes near zero inside a stack (see unixnu_kernel_stack_shift).
 +	 */
 +	stack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;
++#else
++	stack_addr_mask = roundup_pow2(kernel_stack_size) - 1;
++#endif
  	kernel_stack_mask = ~stack_addr_mask;
 +	unixnu_kernel_stack_shift = (uint32_t)__builtin_ctzl(stack_addr_mask + 1);
  }
@@ -1580,11 +1588,12 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
 index d3cd6e8..a8ba8cf 100644
 --- a/osfmk/vm/vm_dyld_pager.c
 +++ b/osfmk/vm/vm_dyld_pager.c
-@@ -145,12 +145,12 @@ const struct memory_object_pager_ops dyld_pager_ops = {
+@@ -145,12 +145,21 @@ const struct memory_object_pager_ops dyld_pager_ops = {
  
  /* funciton that calculates delta pointer that remains within the same page by using nospec ISA */
  static inline bool
 -_delta_ptr_within_page_nospec(uint64_t ** __nonnull ptr, uint64_t deltaByteCount, bool *crossing_page, uintptr_t userVA)
++#if !defined(__ARM_16K_PG__)
 +_delta_ptr_within_page_nospec(uint64_t ** __nonnull ptr, uint64_t deltaByteCount, bool *crossing_page, uintptr_t userVA, unsigned int page_shift)
  {
 -	uintptr_t old_page = (uintptr_t)*ptr >> PAGE_SHIFT;
@@ -1594,29 +1603,45 @@ index d3cd6e8..a8ba8cf 100644
  	uint64_t  nospec_delta = deltaByteCount;
 -	uintptr_t page_offset = (uintptr_t)*ptr & PAGE_MASK;
 +	uintptr_t page_offset = (uintptr_t)*ptr & ((1UL << page_shift) - 1);
++#else
++_delta_ptr_within_page_nospec(uint64_t ** __nonnull ptr, uint64_t deltaByteCount, bool *crossing_page, uintptr_t userVA)
++{
++	uintptr_t old_page = (uintptr_t)*ptr >> PAGE_SHIFT;
++	uintptr_t new_page = ((uintptr_t)*ptr + deltaByteCount) >> PAGE_SHIFT;
++	uint64_t  nospec_delta = deltaByteCount;
++	uintptr_t page_offset = (uintptr_t)*ptr & PAGE_MASK;
++#endif
  #if __arm64__
  	bool      nospec_delta_valid = false;
  	SPECULATION_GUARD_ZEROING_XXX(
-@@ -372,7 +372,8 @@ fixupPage64(
+@@ -372,7 +381,12 @@ fixupPage64(
  	struct mwl_info_hdr                   *hdr = (struct mwl_info_hdr *)link_info;
  	uint64_t                              *bindsArray  = (uint64_t *)((uintptr_t)hdr + hdr->mwli_binds_offset);
  	uint16_t                              firstStartOffset = segInfo->page_start[pageIndex];
 -	vm_offset_t                           end_contents = contents + PAGE_SIZE;
++#if !defined(__ARM_16K_PG__)
 +	vm_offset_t                           end_contents = contents + segInfo->page_size;
 +	unsigned int                          page_shift = __builtin_ctz((uint32_t)segInfo->page_size);
++#else
++	vm_offset_t                           end_contents = contents + PAGE_SIZE;
++#endif
  	//  For DYLD_CHAINED_PTR_64 (arm64 and x86_64) and DYLD_CHAINED_PTR_32 (arm64_32) the stride is always 4
  	uint64_t                              step_multiplier = 4; // 4-byte stride
  	/*
-@@ -428,7 +429,7 @@ fixupPage64(
+@@ -428,7 +442,11 @@ fixupPage64(
  		}
  		/* shifts chain to a delta, chain cannot be used to access outside of page speculatively after this point */
  		bool crossing_page = false;
 -		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA);
++#if !defined(__ARM_16K_PG__)
 +		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA, page_shift);
++#else
++		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA);
++#endif
  		if (crossing_page) {
  			return KERN_FAILURE;
  		}
-@@ -585,11 +586,19 @@ signPointer(
+@@ -585,11 +603,21 @@ signPointer(
  	switch (key) {
  	case ptrauth_key_asia:
  	case ptrauth_key_asda:
@@ -1625,6 +1650,7 @@ index d3cd6e8..a8ba8cf 100644
  		} else {
  			*signedAddr = (uintptr_t)pmap_sign_user_ptr((void *)unsignedAddr, key, extendedDiscriminator, pager->dyld_a_key);
  		}
++#if !defined(__ARM_16K_PG__)
 +		static int sheng_sign_logged = 0;
 +		if (!sheng_sign_logged) {
 +			sheng_sign_logged = 1;
@@ -1633,55 +1659,71 @@ index d3cd6e8..a8ba8cf 100644
 +			    (unsigned long long)extendedDiscriminator, (unsigned long long)pager->dyld_a_key,
 +			    (unsigned long long)*signedAddr);
 +		}
++#endif
  		break;
  
  	default:
-@@ -619,7 +628,8 @@ fixupPageAuth64(
+@@ -619,7 +647,12 @@ fixupPageAuth64(
  	uint32_t             link_info_size = pager->dyld_link_info_size;
  	struct mwl_info_hdr  *hdr = (struct mwl_info_hdr *)link_info;
  	uint64_t             *bindsArray = (uint64_t*)((uintptr_t)link_info + hdr->mwli_binds_offset);
 -	vm_offset_t          end_contents = contents + PAGE_SIZE;
++#if !defined(__ARM_16K_PG__)
 +	vm_offset_t          end_contents = contents + segInfo->page_size;
 +	unsigned int         page_shift = __builtin_ctz((uint32_t)segInfo->page_size);
++#else
++	vm_offset_t          end_contents = contents + PAGE_SIZE;
++#endif
  	bool                 valid_chain = false;
  	uint64_t             step_multiplier = 8; // always 8-bytes stride for arm64e pages
  
-@@ -664,6 +674,12 @@ fixupPageAuth64(
+@@ -664,6 +697,14 @@ fixupPageAuth64(
  		/* delta that can be used speculatively */
  		delta = (value >> 51) & 0x7FF;
  		delta *= step_multiplier;
++#if !defined(__ARM_16K_PG__)
 +		static int sheng_fixup64_logged = 0;
 +		if (sheng_fixup64_logged < 12) {
 +			printf("sheng-chain[%d]: off=0x%llx value=0x%llx\n",
 +			    sheng_fixup64_logged, (unsigned long long)((uintptr_t)chain - contents), (unsigned long long)value);
 +			sheng_fixup64_logged++;
 +		}
++#endif
  		bool isAuth = (value & 0x8000000000000000ULL);
  		bool isBind = (value & 0x4000000000000000ULL);
  		if (isAuth) {
-@@ -719,7 +735,7 @@ fixupPageAuth64(
+@@ -719,7 +760,11 @@ fixupPageAuth64(
  			}
  		}
  		bool crossing_page = false;;
 -		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA);
++#if !defined(__ARM_16K_PG__)
 +		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA, page_shift);
++#else
++		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA);
++#endif
  
  		if (crossing_page) {
  			return KERN_FAILURE;
-@@ -742,7 +758,8 @@ fixupCachePageAuth64(
+@@ -742,7 +787,12 @@ fixupCachePageAuth64(
  	void                 *link_info = pager->dyld_link_info;
  	uint32_t             link_info_size = pager->dyld_link_info_size;
  	struct mwl_info_hdr  *hdr = (struct mwl_info_hdr *)link_info;
 -	vm_offset_t          end_contents = contents + PAGE_SIZE;
++#if !defined(__ARM_16K_PG__)
 +	vm_offset_t          end_contents = contents + segInfo->page_size;
 +	unsigned int         page_shift = __builtin_ctz((uint32_t)segInfo->page_size);
++#else
++	vm_offset_t          end_contents = contents + PAGE_SIZE;
++#endif
  	bool                 valid_chain = false;
  	uint64_t             step_multiplier = 8; // always 8-bytes stride for arm64e
  
-@@ -786,6 +803,13 @@ fixupCachePageAuth64(
+@@ -786,6 +836,15 @@ fixupCachePageAuth64(
  		/* delta that can be used speculatively */
  		delta = (value >> 52) & 0x7FF;
  		delta *= step_multiplier;
++#if !defined(__ARM_16K_PG__)
 +		static int sheng_fixup_logged = 0;
 +		if (!sheng_fixup_logged) {
 +			sheng_fixup_logged = 1;
@@ -1689,23 +1731,29 @@ index d3cd6e8..a8ba8cf 100644
 +			    (unsigned long long)value, (unsigned long long)hdr->mwli_image_address,
 +			    (unsigned long long)hdr->mwli_slide, firstStartOffset, pageIndex, (unsigned long long)userVA);
 +		}
++#endif
  		bool isAuth = (value & 0x8000000000000000ULL);
  		if (isAuth) {
  			bool        addrDiv = ((value & (1ULL << 50)) != 0);
-@@ -806,7 +830,7 @@ fixupCachePageAuth64(
+@@ -806,7 +865,11 @@ fixupCachePageAuth64(
  			*chain = target + high8;
  		}
  		bool crossing_page = false;
 -		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA);
++#if !defined(__ARM_16K_PG__)
 +		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA, page_shift);
++#else
++		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA);
++#endif
  		if (crossing_page) {
  			return KERN_FAILURE;
  		}
-@@ -865,7 +889,14 @@ fixup_page(
+@@ -865,7 +928,18 @@ fixup_page(
  		segEndAddress = segStartAddress + seg->page_count * seg->page_size;
  		if (segStartAddress <= userVA && userVA < segEndAddress) {
  			segInfo = seg;
 -			pageIndex = (uint32_t)(userVA - segStartAddress) / PAGE_SIZE;
++#if !defined(__ARM_16K_PG__)
 +			pageIndex = (uint32_t)(userVA - segStartAddress) / seg->page_size;
 +			static int sheng_mwl_logged = 0;
 +			if (!sheng_mwl_logged) {
@@ -1714,13 +1762,17 @@ index d3cd6e8..a8ba8cf 100644
 +				    hdr->mwli_pointer_format, hdr->mwli_page_size, seg->page_size, seg->page_count, pageIndex,
 +				    (unsigned long long)userVA, (unsigned long long)segStartAddress);
 +			}
++#else
++			pageIndex = (uint32_t)(userVA - segStartAddress) / PAGE_SIZE;
++#endif
  
  			/* ensure seg->size fits in link_info_size */
  			if ((uintptr_t)seg + seg->size > (uintptr_t)link_info + link_info_size) {
-@@ -954,6 +985,82 @@ fixup_page(
+@@ -954,6 +1028,84 @@ fixup_page(
  	return KERN_SUCCESS;
  }
  
++#if !defined(__ARM_16K_PG__)
 +/*
 + * Fault one backing page into a kernel buffer (mirrors shared_region_pager_peek).
 + * Used when the fixup page size exceeds PAGE_SIZE so the full fixup page can be assembled.
@@ -1796,33 +1848,39 @@ index d3cd6e8..a8ba8cf 100644
 +	}
 +	return tainted ? KERN_CODESIGN_ERROR : KERN_SUCCESS;
 +}
++#endif /* !defined(__ARM_16K_PG__) */
 +
  /*
   * dyld_pager_data_request()
   *
-@@ -991,6 +1098,10 @@ dyld_pager_data_request(
+@@ -991,6 +1143,12 @@ dyld_pager_data_request(
  	struct mwl_info_hdr     *hdr;
  	uint32_t                r;
  	uint64_t                userVA;
++#if !defined(__ARM_16K_PG__)
 +	uint32_t                mwli_page_size;
 +	void                   *fixup_buffer = NULL;
 +	void                   *fixup_alloc = NULL;
 +	uint32_t                i;
++#endif
  
  	fault_info.stealth = TRUE;
  	fault_info.io_sync = FALSE;
-@@ -1003,6 +1114,7 @@ dyld_pager_data_request(
+@@ -1003,6 +1161,9 @@ dyld_pager_data_request(
  	assert(os_ref_get_count_raw(&pager->dyld_ref_count) > 1); /* pager is alive */
  	assert(pager->dyld_is_mapped); /* pager is mapped */
  	hdr = (struct mwl_info_hdr *)pager->dyld_link_info;
++#if !defined(__ARM_16K_PG__)
 +	mwli_page_size = hdr->mwli_page_size;
++#endif
  
  	/*
  	 * Gather in a UPL all the VM pages requested by VM.
-@@ -1041,6 +1153,20 @@ dyld_pager_data_request(
+@@ -1041,6 +1202,22 @@ dyld_pager_data_request(
  	assert(src_top_object != VM_OBJECT_NULL);
  	vm_object_reference(src_top_object); /* keep the source object alive */
  
++#if !defined(__ARM_16K_PG__)
 +	/*
 +	 * 16 KiB fixup pages on a 4 KiB kernel: assemble the whole fixup page in a scratch
 +	 * buffer, apply the chain once, then copy out the requested 4 KiB part.
@@ -1836,14 +1894,16 @@ index d3cd6e8..a8ba8cf 100644
 +		}
 +		fixup_buffer = (void *)(((uintptr_t)fixup_alloc + mwli_page_size - 1) & ~((uintptr_t)mwli_page_size - 1));
 +	}
++#endif
 +
  	/*
  	 * Fill in the contents of the pages requested by VM.
  	 */
-@@ -1164,6 +1290,16 @@ retry_src_fault:
+@@ -1164,6 +1341,18 @@ retry_src_fault:
  		 */
  		bcopy((const char *)src_vaddr, (char *)dst_vaddr, PAGE_SIZE);
  
++#if !defined(__ARM_16K_PG__)
 +		static int sheng_src_logged = 0;
 +		if (sheng_src_logged < 4) {
 +			uint64_t src8 = 0;
@@ -1853,14 +1913,16 @@ index d3cd6e8..a8ba8cf 100644
 +			    (unsigned int)VM_PAGE_GET_PHYS_PAGE(src_page));
 +			sheng_src_logged++;
 +		}
++#endif
 +
  		/*
  		 * Figure out what the original user virtual address was, based on the offset.
  		 */
-@@ -1187,6 +1323,34 @@ retry_src_fault:
+@@ -1187,6 +1376,36 @@ retry_src_fault:
  				panic("%s(): Range not found for offset 0x%llx", __func__, (long long)cur_offset);
  			}
  			retval = KERN_FAILURE;
++#if !defined(__ARM_16K_PG__)
 +		} else if (mwli_page_size > PAGE_SIZE) {
 +			/* Assemble the whole fixup page, apply the chain once, copy out the requested part. */
 +			vm_object_offset_t page_off = offset + cur_offset;
@@ -1889,16 +1951,19 @@ index d3cd6e8..a8ba8cf 100644
 +					bcopy((const char *)fixup_buffer + (vm_offset_t)part * PAGE_SIZE, (char *)dst_vaddr, PAGE_SIZE);
 +				}
 +			}
++#endif /* !defined(__ARM_16K_PG__) */
  		} else if (fixup_page(dst_vaddr, userVA, pager) != KERN_SUCCESS) {
  			/* KDBG / printf was done under fixup_page() */
  			retval = KERN_FAILURE;
-@@ -1253,6 +1417,9 @@ done:
+@@ -1253,6 +1472,11 @@ done:
  	if (src_top_object != VM_OBJECT_NULL) {
  		vm_object_deallocate(src_top_object);
  	}
++#if !defined(__ARM_16K_PG__)
 +	if (fixup_alloc != NULL) {
 +		kfree_data(fixup_alloc, 2 * (vm_size_t)mwli_page_size);
 +	}
++#endif
  	return retval;
  }
  

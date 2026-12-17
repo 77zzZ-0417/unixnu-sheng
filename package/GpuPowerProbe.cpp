@@ -59,6 +59,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <kern/thread.h>
+#include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 extern "C" {
@@ -686,10 +687,10 @@ void gpuSetActlr() {
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t size);
 bool physRead64(uint64_t pa, uint64_t *out) {
-    const vm_offset_t va = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(0xfff)), 0x1000, 0x7 /* VM_WIMG_IO */);
+    const vm_offset_t va = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(PAGE_MASK)), PAGE_SIZE, 0x7 /* VM_WIMG_IO */);
     if (!va) return false;
-    *out = *reinterpret_cast<volatile uint64_t *>(va + (pa & 0xff8));
-    ml_io_unmap(va, 0x1000);
+    *out = *reinterpret_cast<volatile uint64_t *>(va + ((pa & PAGE_MASK) & ~uint64_t(7)));
+    ml_io_unmap(va, PAGE_SIZE);
     return true;
 }
 // NativeAdrenoVm::sampleWord's cached reader: one aligned word through the kernel's cacheable physical aperture, so a line a client's
@@ -715,10 +716,10 @@ extern "C" {volatile uint64_t native_adreno_audit_ticks; volatile uint32_t nativ
 int lineAudit(uint64_t pa, size_t bytes, uint32_t *dirty, uint32_t *stale) {
     if (!bytes || ((pa | bytes) & 63) || (pa & 0xfff) + bytes > 0x1000 || !pmap_valid_address(pa)) return 1;
     const uint64_t began = mach_absolute_time();
-    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(0xfff)), 0x1000, 0x7 /* VM_WIMG_IO */);
+    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(PAGE_MASK)), PAGE_SIZE, 0x7 /* VM_WIMG_IO */);
     const vm_offset_t cached = phystokv(pa);
-    if (!page || !cached) {if (page) ml_io_unmap(page, 0x1000); return 1;}
-    const vm_offset_t dram = page + vm_offset_t(pa & 0xfff);
+    if (!page || !cached) {if (page) ml_io_unmap(page, PAGE_SIZE); return 1;}
+    const vm_offset_t dram = page + vm_offset_t(pa & PAGE_MASK);
     for (size_t at = 0; at < bytes; at += 64) {
         const volatile uint64_t *c = reinterpret_cast<const volatile uint64_t *>(cached + at);
         const volatile uint64_t *d = reinterpret_cast<const volatile uint64_t *>(dram + at);
@@ -730,13 +731,13 @@ int lineAudit(uint64_t pa, size_t bytes, uint32_t *dirty, uint32_t *stale) {
         bool written = true;
         for (unsigned i = 0; i < 8; ++i) if (d[i] != copy[i]) written = false;
         if (written) {
-            if (!*dirty && !native_adreno_audit_attr) native_adreno_audit_attr = 0x100 | (pmap_cache_attributes(unsigned(pa >> 12)) & 0xff);
+            if (!*dirty && !native_adreno_audit_attr) native_adreno_audit_attr = 0x100 | (pmap_cache_attributes(unsigned(pa >> PAGE_SHIFT)) & 0xff);
             ++*dirty;
         } else {
             ++*stale;
         }
     }
-    ml_io_unmap(page, 0x1000);
+    ml_io_unmap(page, PAGE_SIZE);
     native_adreno_audit_ticks += mach_absolute_time() - began;
     return 0;
 }
@@ -1598,10 +1599,11 @@ int wrapperRound(IOService *svc, int &ok, int &n, IOReturn &err, int &errAt, uin
 extern "C" volatile uint32_t native_adreno_io_coherent __attribute__((weak));
 extern "C" {char native_gpu_coherence_row[120]; uint32_t native_gpu_coherence[8];}
 bool dramPage(uint64_t pa, uint32_t *out) {
-    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa), 0x1000, 0x7 /* VM_WIMG_IO */);
+    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(PAGE_MASK)), PAGE_SIZE, 0x7 /* VM_WIMG_IO */);
     if (!page) return false;
-    for (unsigned i = 0; i < 1024; ++i) out[i] = reinterpret_cast<const volatile uint32_t *>(page)[i];
-    ml_io_unmap(page, 0x1000);
+    const volatile uint32_t *words = reinterpret_cast<const volatile uint32_t *>(page + vm_offset_t(pa & PAGE_MASK));
+    for (unsigned i = 0; i < 1024; ++i) out[i] = words[i];
+    ml_io_unmap(page, PAGE_SIZE);
     return true;
 }
 bool gpuCopyPage(uint64_t src, uint64_t dst) {
@@ -1621,7 +1623,8 @@ extern "C" {char native_gpu_walk_row[80];}
 static bool walkProbe(NativeAdrenoVm *vm) {
     constexpr uint64_t kBase = 0x18100000;
     constexpr size_t kBytes = 2 * 4096;
-    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kBytes, 4096));
+    const size_t allocBytes = round_page(kBytes);
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(allocBytes, PAGE_SIZE));
     if (!buf) {snprintf(native_gpu_walk_row, sizeof native_gpu_walk_row, "W nomem -> off"); return false;}
     volatile uint32_t *A = reinterpret_cast<volatile uint32_t *>(buf), *B = A + 1024;
     for (unsigned i = 0; i < 1024; ++i) {A[i] = 0x66660000u | i; B[i] = 0;}
@@ -1661,7 +1664,7 @@ static bool walkProbe(NativeAdrenoVm *vm) {
     pass = !st && dirtyAt && copied == 1024 && !fault[0];
     (void)NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
     (void)mem.release();
-    IOFreeAligned(buf, kBytes);
+    IOFreeAligned(buf, allocBytes);
     snprintf(native_gpu_walk_row, sizeof native_gpu_walk_row, "W d%u c%u f%x s%x -> %s", dirtyAt, copied, fault[0], uint32_t(st),
              pass ? "on" : "off");
     return pass;
@@ -1676,7 +1679,8 @@ void coherenceProbe(NativeAdrenoVm *vm) {
     }
     constexpr uint64_t kIova = 0x18000000;
     constexpr size_t kBytes = 4 * 4096;
-    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kBytes, 4096));
+    const size_t allocBytes = round_page(kBytes);
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(allocBytes, PAGE_SIZE));
     NativeAdrenoMemory mem;
     uint64_t handle = 0;
     IOReturn st = buf ? mem.importTask(kernel_task, uint64_t(uintptr_t(buf)), kBytes, 40, kBytes) : kIOReturnNoMemory;
@@ -1730,7 +1734,7 @@ void coherenceProbe(NativeAdrenoVm *vm) {
     // Whatever the result, no line of these pages stays in a CPU cache (a stale clean copy would outlive the free).
     if (buf) (void)NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
     (void)mem.release();
-    if (buf) IOFreeAligned(buf, kBytes);
+    if (buf) IOFreeAligned(buf, allocBytes);
     k[7] = pass;
     native_adreno_io_coherent = pass ? 1 : 0;
     // The walk proof needs the data path proved (it reads the copy through it); gpu-walk=0 keeps every table page cleaned.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a complete arm64 macOS fingerprint runtime bundle (CLI, daemon, PrefPane, AuthPlugin, fallback App); never deploy."""
 from pathlib import Path
-import hashlib, math, plistlib, shutil, struct, subprocess, sys, zlib
+import hashlib, math, os, plistlib, shutil, struct, subprocess, sys, zlib
 
 root = Path(__file__).resolve().parents[1]
 if len(sys.argv) != 2:
@@ -156,8 +156,11 @@ signed_targets = [
     ('ShengFingerprint.prefPane', 'org.unixnu.sheng.fp.ShengFingerprint-prefPane'),
     ('Xiaomi Fingerprint.app', 'org.unixnu.sheng.fp.app'),
 ]
+codesign_pagesize = os.environ.get('UNIXNU_CODESIGN_PAGESIZE', '16384')
+if codesign_pagesize not in ('4096', '16384'):
+    raise SystemExit(f'UNIXNU_CODESIGN_PAGESIZE must be 4096 or 16384, got {codesign_pagesize!r}')
 for name, ident in signed_targets:
-    run('codesign', '--force', '--sign', '-', '--identifier', ident, out / name)
+    run('codesign', '--force', '--sign', '-', '--pagesize', codesign_pagesize, '--identifier', ident, out / name)
     run('codesign', '--verify', '--strict', out / name)
 
 files = sorted(p for p in out.rglob('*') if p.is_file() and p.name != 'SHA256SUMS')

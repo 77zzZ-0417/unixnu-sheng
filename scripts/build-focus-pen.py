@@ -195,12 +195,15 @@ def main():
 
     # Native clients require system Bluetooth permissions, qualified on the target separately.
     # No platform-application, task-port, keychain, HCI or sandbox-bypass entitlement.
-    run('codesign', '--force', '--sign', '-', '--pagesize', '4096',
+    codesign_pagesize = os.environ.get('UNIXNU_CODESIGN_PAGESIZE', '16384')
+    if codesign_pagesize not in ('4096', '16384'):
+        raise SystemExit(f'UNIXNU_CODESIGN_PAGESIZE must be 4096 or 16384, got {codesign_pagesize!r}')
+    run('codesign', '--force', '--sign', '-', '--pagesize', codesign_pagesize,
         '--identifier', 'org.unixnu.focus-pen', pressure)
     if appex is not None:
-        run('codesign', '--force', '--sign', '-', '--pagesize', '4096',
+        run('codesign', '--force', '--sign', '-', '--pagesize', codesign_pagesize,
             '--identifier', 'org.unixnu.xiaomi-pen-status.live-activity', appex)
-    run('codesign', '--force', '--sign', '-', '--pagesize', '4096',
+    run('codesign', '--force', '--sign', '-', '--pagesize', codesign_pagesize,
         '--entitlements', ROOT / 'scripts/pen/status.entitlements', app)
     verify_targets = [pressure, app] + ([appex] if appex is not None else [])
     for target in verify_targets:
