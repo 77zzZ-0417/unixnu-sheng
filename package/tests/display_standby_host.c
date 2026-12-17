@@ -211,6 +211,8 @@ static void test_dfps_and_vblank_constants(void)
     CHECK(sheng_disp_dfps_avr_vtotal(0x02f00002u, 499999u) == 0u);
     CHECK(sheng_disp_dfps_avr_vtotal(0x02f00002u, 8000001u) == 0u);
     CHECK(SHENG_DISP_MDSS_GIC_INTID == 115u);
+    CHECK(SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN == (1u << 24));
+    CHECK(SHENG_DISP_MDP_IRQ_INTF0_VSYNC == (1u << 25));
     CHECK(SHENG_DISP_MDP_IRQ_INTF1_VSYNC == (1u << 27));
     CHECK(SHENG_DSI_VID_CFG0_AVR_EN == (1u << 29));
 

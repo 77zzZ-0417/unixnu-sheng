@@ -256,6 +256,32 @@ enum ShengPs5169Mode {
                                          SHENG_DP_INTR_WRONG_CNT | SHENG_DP_INTR_I2C_NACK | \
                                          SHENG_DP_INTR_I2C_DEFER | SHENG_DP_INTR_AUX_ERR)
 
+// ---- SM8550 DPU 9.0 External Scanout Pipeline (verified against Linux dpu_9_0_sm8550.h) ----
+// All offsets are relative to MDSS base 0x0ae00000 (= catalog MDP offset + 0x1000).
+// 100% disjoint from internal Dual-DSI (CTL_0=0x16000, VIG0-1, DMA0-1, LM_0-1, PP_0-1, INTF_1-2).
+#define SHENG_DPU_MDSS_BASE             UINT64_C(0x0ae00000)
+#define SHENG_DPU_MDSS_SIZE             UINT64_C(0x80000)
+#define SHENG_DPU_VIG0                  0x05000u // Read-only QoS/LUT/CDP/CLK source from firmware
+#define SHENG_DPU_CTL1                  0x17000u // CTL_1 (catalog 0x16000 + 0x1000)
+#define SHENG_DPU_DMA4                  0x2d000u // SSPP_DMA4 (catalog 0x2c000 + 0x1000, len 0x344)
+#define SHENG_DPU_DMA5                  0x2f000u // SSPP_DMA5 (catalog 0x2e000 + 0x1000, len 0x344)
+#define SHENG_DPU_INTF0                 0x35000u // INTF_0 (INTF_DP, catalog 0x34000 + 0x1000)
+#define SHENG_DPU_LM4                   0x49000u // LM_4 (catalog 0x48000 + 0x1000)
+#define SHENG_DPU_LM5                   0x4a000u // LM_5 (catalog 0x49000 + 0x1000)
+#define SHENG_DPU_MERGE3D2              0x51000u // MERGE_3D_2 (catalog 0x50000 + 0x1000)
+#define SHENG_DPU_PP4                   0x6e000u // PINGPONG_4 (catalog 0x6d000 + 0x1000)
+#define SHENG_DPU_PP5                   0x6f000u // PINGPONG_5 (catalog 0x6e000 + 0x1000)
+
+// CTL_1 flush bits (verified against mainline Linux dpu_hw_ctl.c)
+#define SHENG_DPU_FLUSH_LM4             (1u << 10)
+#define SHENG_DPU_FLUSH_DMA4            (1u << 13)
+#define SHENG_DPU_FLUSH_DMA5            (1u << 14)
+#define SHENG_DPU_FLUSH_CTL             (1u << 17)
+#define SHENG_DPU_FLUSH_LM5             (1u << 20)
+#define SHENG_DPU_FLUSH_MERGE3D         (1u << 23)
+#define SHENG_DPU_FLUSH_PERIPH          (1u << 30)
+#define SHENG_DPU_FLUSH_INTF            (1u << 31)
+
 // ---- Structures ----
 
 enum ShengDpAltDecodeResult {
@@ -340,6 +366,29 @@ struct ShengDpTuParams {
     uint32_t valid_boundary2;
     uint32_t mvid;
     uint32_t nvid;
+};
+
+struct ShengDpDpuPlan {
+    uint32_t width;
+    uint32_t height;
+    uint8_t  dual_lm;
+    uint32_t slice_left;
+    uint32_t slice_right;
+    uint32_t h_total_wide;
+    uint32_t v_total;
+    uint32_t hsync_ctl;
+    uint32_t vsync_per_f0;
+    uint32_t vsync_pw_f0;
+    uint32_t disp_hctl;
+    uint32_t disp_vstart_f0;
+    uint32_t disp_vend_f0;
+    uint32_t act_vstart_f0;
+    uint32_t act_vend_f0;
+    uint32_t pol_ctl;
+    uint32_t fetch_pipe_active;
+    uint32_t merge_3d_active;
+    uint32_t ctl_flush_start;
+    uint32_t ctl_flush_flip;
 };
 
 struct ShengDpStatusSnapshot {
@@ -942,6 +991,63 @@ static inline int sheng_dp_edid_parse(const uint8_t *edid, uint32_t len, struct 
         fhd.refresh_hz = 60u; fhd.preferred = 1u;
         sheng_dp_edid_add_mode(out, &fhd);
     }
+    return 1;
+}
+
+static inline int sheng_dp_dpu_plan_mode(const struct ShengDpTiming *m,
+                                         struct ShengDpDpuPlan *out)
+{
+    if (!m || !out) return 0;
+    memset(out, 0, sizeof(*out));
+    const uint32_t w = m->h_active;
+    const uint32_t h = m->v_active;
+    if (w < 320u || w > 3840u || (w & 1u) != 0u || h < 240u || h > 2160u) return 0;
+
+    const uint8_t dual = (w > 2560u) ? 1u : 0u;
+    const uint32_t slice_left = dual ? (w / 2u) : w;
+    const uint32_t slice_right = dual ? (w - slice_left) : 0u;
+
+    // SM8550 widebus=1 (2 px/clk) INTF_0 timing (verified against Linux dpu_hw_intf.c)
+    const uint32_t h_act = w / 2u;
+    const uint32_t h_fp  = m->h_front_porch / 2u;
+    const uint32_t h_sw  = m->h_sync_width / 2u;
+    const uint32_t h_blank_half = m->h_blank / 2u;
+    const uint32_t h_bp  = (h_blank_half > h_fp + h_sw) ? (h_blank_half - h_fp - h_sw) : 8u;
+    const uint32_t h_tot = h_act + h_fp + h_sw + h_bp;
+    const uint32_t v_tot = h + m->v_blank;
+    const uint32_t v_bp  = (m->v_blank > (uint32_t)m->v_front_porch + m->v_sync_width)
+        ? ((uint32_t)m->v_blank - m->v_front_porch - m->v_sync_width) : 4u;
+
+    const uint32_t h_start = h_sw + h_bp;
+    const uint32_t h_end   = h_start + h_act - 1u;
+    const uint32_t disp_vstart = ((uint32_t)m->v_sync_width + v_bp) * h_tot + h_start;
+    const uint32_t disp_vend   = (v_tot - m->v_front_porch) * h_tot - h_fp - 1u;
+    const uint32_t act_vstart  = disp_vstart;
+    const uint32_t act_vend    = act_vstart + h * h_tot - 1u;
+
+    out->width = w;
+    out->height = h;
+    out->dual_lm = dual;
+    out->slice_left = slice_left;
+    out->slice_right = slice_right;
+    out->h_total_wide = h_tot;
+    out->v_total = v_tot;
+    out->hsync_ctl = (h_tot << 16) | h_sw;
+    out->vsync_per_f0 = v_tot * h_tot;
+    out->vsync_pw_f0 = (uint32_t)m->v_sync_width * h_tot;
+    out->disp_hctl = (h_end << 16) | h_start;
+    out->disp_vstart_f0 = disp_vstart;
+    out->disp_vend_f0 = disp_vend;
+    out->act_vstart_f0 = act_vstart;
+    out->act_vend_f0 = act_vend;
+    out->pol_ctl = (((uint32_t)m->v_sync_neg & 1u) << 1) | ((uint32_t)m->h_sync_neg & 1u);
+    out->fetch_pipe_active = dual ? ((1u << 4) | (1u << 5)) : (1u << 4);
+    out->merge_3d_active = dual ? (1u << 2) : 0u;
+    out->ctl_flush_start = SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_LM4 |
+                           SHENG_DPU_FLUSH_INTF | SHENG_DPU_FLUSH_PERIPH | SHENG_DPU_FLUSH_CTL |
+                           (dual ? (SHENG_DPU_FLUSH_DMA5 | SHENG_DPU_FLUSH_LM5 | SHENG_DPU_FLUSH_MERGE3D) : 0u);
+    out->ctl_flush_flip  = SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_CTL |
+                           (dual ? (SHENG_DPU_FLUSH_DMA5 | SHENG_DPU_FLUSH_LM5) : 0u);
     return 1;
 }
 

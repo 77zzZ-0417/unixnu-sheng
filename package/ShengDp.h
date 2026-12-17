@@ -42,6 +42,8 @@ bool sheng_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t 
 void sheng_dp_dpu_stop(void);
 uint32_t sheng_dp_dpu_frame_count(void);
 bool sheng_dp_dpu_flush_pending(void);
+bool sheng_dp_dpu_is_active(void);
+bool sheng_dp_set_sink_power(bool on);
 
 #ifdef __cplusplus
 }

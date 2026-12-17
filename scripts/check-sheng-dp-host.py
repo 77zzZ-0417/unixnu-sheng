@@ -74,8 +74,64 @@ for marker in ('sheng_i2c_hub2_xfer', 'addr == kAddress', 'hub2XferAction', 'loo
         raise SystemExit(f'FAIL: AppleARMBacklight.cpp missing {marker!r}')
 
 ldp_src = (PACKAGE / 'LegacyDisplayProbe.cpp').read_text()
-if 'sheng_dp_probe' not in ldp_src:
-    raise SystemExit('FAIL: LegacyDisplayProbe.cpp missing sheng_dp_probe')
+for marker in ('sheng_dp_probe', 'sheng_external_display_static_init', 'sheng_ext_display_attach', 'dispext0'):
+    if marker not in ldp_src:
+        raise SystemExit(f'FAIL: LegacyDisplayProbe.cpp missing {marker!r}')
+
+# Verify Phase 3 DPU 9.0, INTF_0 IRQ, ShengExternalDisplay, and SMMU 8-slot invariants.
+for marker in (
+    'SHENG_DPU_CTL1',
+    'SHENG_DPU_DMA4',
+    'SHENG_DPU_INTF0',
+    'SHENG_DPU_MERGE3D2',
+    'sheng_dp_dpu_plan_mode',
+    'sheng_dp_dpu_start',
+    'sheng_dp_dpu_flip',
+    'sheng_dp_dpu_stop',
+    'sheng_dp_dpu_is_active',
+):
+    if marker not in dp_src:
+        raise SystemExit(f'FAIL: ShengDp.cpp missing Phase 3 {marker!r}')
+if '+ 0x700u' in dp_src:
+    raise SystemExit('FAIL: ShengDp.cpp must NOT write SM8650 UCSC +0x700u on SM8550 DPU 9.0 (SSPP len=0x344)')
+
+standby_src = (PACKAGE / 'ShengDisplayStandby.cpp').read_text()
+for marker in (
+    'SHENG_DISP_MDP_IRQ_INTF0_VSYNC',
+    'SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN',
+    'sheng_ext_vblank_register',
+    'sheng_ext_vblank_enable',
+    'sheng_ext_vblank_count',
+    'sheng_dp_dpu_is_active',
+):
+    if marker not in standby_src:
+        raise SystemExit(f'FAIL: ShengDisplayStandby.cpp missing {marker!r}')
+
+ext_src = (PACKAGE / 'ShengExternalDisplay.cpp').read_text()
+for marker in (
+    'kExtSmmuSlotBase = 4',
+    'kExtScratchSlot  = 7',
+    'kExtMaxPages     = 8192',
+    'colorRemapMode = 0',
+    'isMainDisplay() override { return false; }',
+    'native_legacy_relbufinfo_notify_dispatch',
+    'native_legacy_hotplug_notify',
+    'extCleanDcachePoC',
+    'sheng_external_display_allocate',
+):
+    if marker not in ext_src:
+        raise SystemExit(f'FAIL: ShengExternalDisplay.cpp missing {marker!r}')
+
+bld_src = (ROOT / 'scripts/build-gop-legacy-display-27.py').read_text()
+for marker in ('ShengExternalDisplay.cpp', '__ZTV20ShengExternalDisplay', '__GLOBAL__sub_I_ShengExternalDisplay.cpp'):
+    if marker not in bld_src:
+        raise SystemExit(f'FAIL: build-gop-legacy-display-27.py missing {marker!r}')
+
+ufs_path = ROOT / 'drivers/ShengUfs/NativeUfs.cpp'
+if ufs_path.is_file():
+    ufs_src = ufs_path.read_text()
+    if 'kDpuSlots = 8' not in ufs_src:
+        raise SystemExit('FAIL: ShengUfs NativeUfs.cpp missing kDpuSlots = 8')
 
 bde_src = (PACKAGE / 'BootDiagExport.c').read_text()
 for marker in ('unixnu_dp_status', 'unixnu_dp_ctrl', 'd_dp_status[] BDE_DC', 'd_dp_ctrl[] BDE_DC'):

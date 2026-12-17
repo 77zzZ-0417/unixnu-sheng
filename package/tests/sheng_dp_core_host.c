@@ -338,12 +338,69 @@ static void test_phase2_link_math_and_training(void)
     CHECK(sheng_dp_check_eq(st, 4u) == 1);
 }
 
+static void test_phase3_dpu_pipeline_plan(void)
+{
+    // Verify SM8550 DPU 9.0 catalog offsets (MDSS 0x0ae00000 + MDP 0x1000 + catalog)
+    CHECK(SHENG_DPU_VIG0 == 0x05000u);
+    CHECK(SHENG_DPU_CTL1 == 0x17000u);
+    CHECK(SHENG_DPU_DMA4 == 0x2d000u);
+    CHECK(SHENG_DPU_DMA5 == 0x2f000u);
+    CHECK(SHENG_DPU_INTF0 == 0x35000u);
+    CHECK(SHENG_DPU_LM4 == 0x49000u);
+    CHECK(SHENG_DPU_LM5 == 0x4a000u);
+    CHECK(SHENG_DPU_MERGE3D2 == 0x51000u);
+    CHECK(SHENG_DPU_PP4 == 0x6e000u);
+    CHECK(SHENG_DPU_PP5 == 0x6f000u);
+
+    // CEA-861 1080p60 single-LM widebus (hAct=960, hFp=44, hSw=22, hBp=74 -> hTot=1100=0x44c, hStart=96=0x60, hEnd=1055=0x41f)
+    struct ShengDpTiming fhd = {148500u, 1920, 280, 88, 44, 1080, 45, 4, 5, 60, 0, 0, 1};
+    struct ShengDpDpuPlan plan;
+    CHECK(sheng_dp_dpu_plan_mode(&fhd, &plan) == 1);
+    CHECK(plan.dual_lm == 0u && plan.slice_left == 1920u && plan.slice_right == 0u);
+    CHECK(plan.h_total_wide == 1100u && plan.v_total == 1125u);
+    CHECK(plan.hsync_ctl == 0x044c0016u);
+    CHECK(plan.disp_hctl == 0x041f0060u);
+    CHECK(plan.vsync_per_f0 == 1125u * 1100u);
+    CHECK(plan.vsync_pw_f0 == 5u * 1100u);
+    CHECK(plan.fetch_pipe_active == (1u << 4)); // DMA4 only, never touches DMA0..3 (bits 0..3)
+    CHECK((plan.fetch_pipe_active & 0x0fu) == 0u);
+    CHECK(plan.merge_3d_active == 0u);
+    CHECK((plan.ctl_flush_start & SHENG_DPU_FLUSH_DMA4) != 0u);
+    CHECK((plan.ctl_flush_start & SHENG_DPU_FLUSH_DMA5) == 0u);
+    CHECK((plan.ctl_flush_flip & (SHENG_DPU_FLUSH_INTF | SHENG_DPU_FLUSH_PERIPH)) == 0u);
+
+    // 2560x1440@60 boundary stays single-LM
+    struct ShengDpTiming qhd = {241500u, 2560, 160, 48, 32, 1440, 41, 3, 5, 60, 0, 1, 1};
+    CHECK(sheng_dp_dpu_plan_mode(&qhd, &plan) == 1);
+    CHECK(plan.dual_lm == 0u && plan.slice_left == 2560u && plan.pol_ctl == 2u);
+
+    // 3840x2160@60 switches to dual-LM (DMA4+DMA5, LM4+LM5, MERGE_3D_2)
+    struct ShengDpTiming uhd = {533250u, 3840, 160, 48, 32, 2160, 62, 3, 5, 60, 0, 1, 1};
+    CHECK(sheng_dp_dpu_plan_mode(&uhd, &plan) == 1);
+    CHECK(plan.dual_lm == 1u && plan.slice_left == 1920u && plan.slice_right == 1920u);
+    CHECK(plan.fetch_pipe_active == ((1u << 4) | (1u << 5)));
+    CHECK((plan.fetch_pipe_active & 0x0fu) == 0u);
+    CHECK(plan.merge_3d_active == (1u << 2));
+    CHECK((plan.ctl_flush_start & SHENG_DPU_FLUSH_DMA5) != 0u);
+    CHECK((plan.ctl_flush_start & SHENG_DPU_FLUSH_LM5) != 0u);
+    CHECK((plan.ctl_flush_start & SHENG_DPU_FLUSH_MERGE3D) != 0u);
+    CHECK((plan.ctl_flush_flip & SHENG_DPU_FLUSH_DMA5) != 0u);
+
+    // Reject odd / zero / oversized modes
+    struct ShengDpTiming bad = fhd;
+    bad.h_active = 1921u;
+    CHECK(sheng_dp_dpu_plan_mode(&bad, &plan) == 0);
+    bad.h_active = 5120u;
+    CHECK(sheng_dp_dpu_plan_mode(&bad, &plan) == 0);
+}
+
 int main(void)
 {
     test_altmode_wire();
     test_mux_planners();
     test_dpcd_and_edid();
     test_phase2_link_math_and_training();
+    test_phase3_dpu_pipeline_plan();
     printf("PASS sheng_dp_core_host (%d checks)\n", gChecks);
     return 0;
 }
