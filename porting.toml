@@ -862,6 +862,13 @@ revision = "fd964ee46eb855543482e2f7261bf49df3d22178"
 command = "python3 scripts/audit-gpu-desktop-comparison.py REFERENCE_CAPTURE CANDIDATE_CAPTURE --output comparison.json"
 result = "The ordered arm64e scene and both signed v0 packages compiled locally. Reference capture sc3cc5-70185657 completed all pane requests and settling with Settings in front of the animation, then returned to fastboot. Candidate sf2a4f-76733c08 restarted WindowServer during the workload; the report command rejected it with status 2."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/GpuPowerProbe.cpp; scripts/check-gpu-power-host.py"
+command = "python3 scripts/check-gpu-power-host.py"
+revision = "c5090d095923e7d5a8428c6df7c68df5ae3b04c4"
+result = "The Weather freeze code audit added a live-HFI GMU restart guard while retaining the published-service heartbeat MMIO gate. The host model passed 470 IFPC, GMU, LLCC, heartbeat, DCVS and ACD checks under ASan/UBSan. The related NativeMetal AIR v117, LRZ and Tier-2 ArgBuf changes passed their offline host tests. Hardware weather reproduction remains pending."
+
 [[area]]
 id = "bluetooth"
 status = "device-verified"
