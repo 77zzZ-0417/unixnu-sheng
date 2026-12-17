@@ -2183,6 +2183,7 @@ void gpuHwInit(bool restarting = false) {
 // [0] restarts, [1] the step a failed one stopped at (7=wake/GX not ready, 8=fail-closed live GMU),
 // [2] its status, [3] RBBM_STATUS observed.
 extern "C" {uint32_t native_gpu_restart[4];}
+extern volatile uint32_t gGpuHfiReady;
 IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     uint32_t *r = native_gpu_restart;
     r[0] = r[0] + 1;
@@ -2194,7 +2195,8 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     const bool liveGmuBlocksSwReset =
         ifpcFlag(kIfpcFlagWanted) || ifpcFlag(kIfpcFlagEnabled) ||
         gVoteInputs.enable_ifpc != 0u || gVoteInputs.enable_acd != 0u ||
-        native_gpu_acd[0] != 0;
+        native_gpu_acd[0] != 0 ||
+        __atomic_load_n(&gGpuHfiReady, __ATOMIC_ACQUIRE) != 0u;
     sheng_gpu_restart_gate_result gate{};
     if (gIfpc.lock) IOLockLock(gIfpc.lock);
     ifpcSetFlag(kIfpcFlagRecovering, true);

@@ -60,6 +60,7 @@ required = [
     'sheng_gpu_ifpc_fenced_mmio(',
     'sheng_gpu_ifpc_evaluate_restart(',
     'SHENG_GPU_RESTART_ALLOW_SW_RESET',
+    '__atomic_load_n(&gGpuHfiReady, __ATOMIC_ACQUIRE) != 0u',
     'notifyGpuSubmitWake(',
     'kDcvsSubmitWakeBit',
     'kDcvsColdWakeReadyBit',
