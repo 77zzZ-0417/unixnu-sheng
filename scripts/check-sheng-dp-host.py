@@ -102,9 +102,17 @@ for marker in (
     'sheng_dp_sink_ready_for_display',
     'sheng_ext_underrun_count',
     '0x00000011u',
+    'dpQuiesceLinkLocked',
+    'wr32(p0, SHENG_DP_P0_TIMING_ENG_EN, 0u)',
+    'wr32(m, SHENG_DPU_MERGE3D2 + 0x004u, 0u)',
 ):
     if marker not in dp_src:
         raise SystemExit(f'FAIL: ShengDp.cpp missing Phase 3 {marker!r}')
+phy_aux_fn = dp_src[dp_src.index('bool phyAuxInit('):dp_src.index('void phyCalibrateAux(')]
+if 'dpQuiesceLinkLocked(st, true)' not in phy_aux_fn:
+    raise SystemExit('FAIL: phyAuxInit() must quiesce active link/pixel clocks before DP_PHY_CTRL SW_RESET_PLL')
+if phy_aux_fn.index('dpQuiesceLinkLocked(st, true)') > phy_aux_fn.index('SHENG_DP_PHY_CTRL, 0x5u'):
+    raise SystemExit('FAIL: phyAuxInit() must call dpQuiesceLinkLocked() BEFORE SHENG_DP_PHY_CTRL SW_RESET_PLL')
 if '+ 0x700u' in dp_src:
     raise SystemExit('FAIL: ShengDp.cpp must NOT write SM8650 UCSC +0x700u on SM8550 DPU 9.0 (SSPP len=0x344)')
 if '0x01000011u' in dp_src or '(1u << 23)' in dp_src:
@@ -143,6 +151,9 @@ for marker in (
 ):
     if marker not in ext_src:
         raise SystemExit(f'FAIL: ShengExternalDisplay.cpp missing {marker!r}')
+cancel_fn = ext_src[ext_src.index('bool cancelSwapsAfterTimeout()'):ext_src.index('IOReturn collectCompletionReports(')]
+if 'return false;' not in cancel_fn or 'return true;' in cancel_fn:
+    raise SystemExit('FAIL: ShengExternalDisplay::cancelSwapsAfterTimeout() (macOS are_timings_enabled) must return false')
 if 'native_legacy_ioav_color(2, 8, 0, 0, 0, 16,' in ext_src:
     raise SystemExit('FAIL: ShengExternalDisplay.cpp must NOT use Colorimetry=16 (triggers b3a8/mtlFmt=550 crash on external display)')
 

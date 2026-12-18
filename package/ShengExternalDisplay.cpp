@@ -1003,6 +1003,14 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                     IOMobileFramebufferLegacy::completeCurrentSwap();
                 }
             }
+            for (unsigned n = 0; n < 16u; ++n) {
+                const OriginalLegacySwapRequest *req = pendingSwapRequest();
+                if (!req) break;
+                if (!activateOnlyPendingSwap(req)) break;
+                removeValidated(req);
+                IOMobileFramebufferLegacy::completeCurrentSwap();
+            }
+            clearValidated();
             transferred = false;
             sheng_dp_dpu_stop();
             releaseDirectSlots();
@@ -1232,6 +1240,14 @@ public:
                     IOMobileFramebufferLegacy::completeCurrentSwap();
                 }
             }
+            for (unsigned n = 0; n < 16u; ++n) {
+                const OriginalLegacySwapRequest *req = pendingSwapRequest();
+                if (!req) break;
+                if (!activateOnlyPendingSwap(req)) break;
+                removeValidated(req);
+                IOMobileFramebufferLegacy::completeCurrentSwap();
+            }
+            clearValidated();
             transferred = false;
             sheng_dp_dpu_stop();
             releaseDirectSlots();
@@ -1350,7 +1366,10 @@ public:
         pendingSlot = -1;
         clearValidated();
         transferred = false;
-        return true;
+        // On macOS 27.3 slot 470 is are_timings_enabled: returning false matches
+        // NativeLegacyDisplay/PadExternalDisplay so disp_has_no_clients_gated does not
+        // reprogram an unplugged external display with a dummy swap.
+        return false;
     }
 
     IOReturn collectCompletionReports(uint32_t swapID, void *, uint32_t *, uint32_t) override {
