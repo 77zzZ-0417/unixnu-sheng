@@ -31,6 +31,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
@@ -342,8 +343,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         if (!w || !h) return false;
         if (!&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state >> 31)) return false;
         const uint32_t stride = (w * 4u + 63u) & ~63u;
-        const uint32_t bytes  = (stride * h + 16383u) & ~16383u;
-        if (bytes > kExtMaxPages * 4096u) return false;
+        const uint32_t align  = (PAGE_SIZE > 16384u) ? static_cast<uint32_t>(PAGE_SIZE) : 16384u;
+        const uint64_t bytes64 = (static_cast<uint64_t>(stride) * h + (align - 1u)) &
+                                 ~static_cast<uint64_t>(align - 1u);
+        if (!bytes64 || bytes64 > static_cast<uint64_t>(kExtMaxPages) * 4096u) return false;
+        const uint32_t bytes = static_cast<uint32_t>(bytes64);
 
         if (scratchBuf && scratchIova && scratchBytes >= bytes && scratchW == w && scratchH == h) {
             return true;
@@ -355,7 +359,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         OSSafeReleaseNULL(scratchBuf);
 
         scratchBuf = IOBufferMemoryDescriptor::inTaskWithOptions(
-            kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), bytes, 16384);
+            kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), bytes, align);
         if (!scratchBuf) return false;
         void *va = scratchBuf->getBytesNoCopy();
         if (!va) {
