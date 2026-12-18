@@ -324,6 +324,7 @@ struct ShengDpDpcdCaps {
     uint8_t  tps3_supported;
     uint8_t  tps4_supported;
     uint8_t  downspread;
+    uint8_t  downstream_present;
 };
 
 #define SHENG_DP_MAX_MODES 16u
@@ -447,6 +448,7 @@ struct ShengDpStatusSnapshot {
     uint32_t dpu_flips;
     uint32_t dpu_frames;
     uint32_t ext_vblanks;
+    uint32_t ext_underruns;
 };
 
 // ---- Pure-C helpers ----
@@ -768,59 +770,258 @@ static inline void sheng_dp_adjust_levels(const uint8_t st[6], uint8_t lanes, ui
     *p = max_p;
 }
 
+// Exact Q32.32 fixed-point helpers (zero float, zero 128-bit division libcalls).
+static inline uint64_t sheng_dp_u64_div_q32(uint64_t num, uint64_t den)
+{
+    if (!den) return 0ULL;
+    const uint64_t ipart = num / den;
+    uint64_t rem = num % den;
+    uint64_t fpart = 0ULL;
+    for (unsigned bit = 32u; bit-- > 0u; ) {
+        rem <<= 1;
+        if (rem >= den) {
+            rem -= den;
+            fpart |= (UINT64_C(1) << bit);
+        }
+    }
+    return (ipart << 32) | fpart;
+}
+
+static inline int64_t sheng_dp_fp_from_frac(int64_t a, int64_t b)
+{
+    if (!b) return 0;
+    const int neg = (a < 0) ^ (b < 0);
+    const uint64_t ua = (a < 0) ? (uint64_t)(-(a + 1)) + 1ULL : (uint64_t)a;
+    const uint64_t ub = (b < 0) ? (uint64_t)(-(b + 1)) + 1ULL : (uint64_t)b;
+    const uint64_t mag = sheng_dp_u64_div_q32(ua, ub);
+    return neg ? -(int64_t)mag : (int64_t)mag;
+}
+
+static inline int64_t sheng_dp_fp_mul(int64_t a, int64_t b)
+{
+    const int neg = (a < 0) ^ (b < 0);
+    const uint64_t ua = (a < 0) ? (uint64_t)(-(a + 1)) + 1ULL : (uint64_t)a;
+    const uint64_t ub = (b < 0) ? (uint64_t)(-(b + 1)) + 1ULL : (uint64_t)b;
+    // Exact 64x64->128 >> 32 using 32-bit limbs (portable C11/C++17, zero compiler-rt calls).
+    const uint64_t a_hi = ua >> 32, a_lo = ua & 0xffffffffULL;
+    const uint64_t b_hi = ub >> 32, b_lo = ub & 0xffffffffULL;
+    const uint64_t p0 = a_lo * b_lo;
+    const uint64_t p1 = a_lo * b_hi;
+    const uint64_t p2 = a_hi * b_lo;
+    const uint64_t p3 = a_hi * b_hi;
+    const uint64_t mag = (p3 << 32) + p1 + p2 + (p0 >> 32);
+    return neg ? -(int64_t)mag : (int64_t)mag;
+}
+
+static inline int64_t sheng_dp_fp_div(int64_t a, int64_t b)
+{
+    if (!b) return 0;
+    const int neg = (a < 0) ^ (b < 0);
+    const uint64_t ua = (a < 0) ? (uint64_t)(-(a + 1)) + 1ULL : (uint64_t)a;
+    const uint64_t ub = (b < 0) ? (uint64_t)(-(b + 1)) + 1ULL : (uint64_t)b;
+    const uint64_t mag = sheng_dp_u64_div_q32(ua, ub);
+    return neg ? -(int64_t)mag : (int64_t)mag;
+}
+
+static inline uint32_t sheng_dp_fp2u32(int64_t v)
+{
+    return (v <= 0) ? 0u : (uint32_t)((uint64_t)v >> 32);
+}
+
+static inline uint32_t sheng_dp_fp2u32_ceil(int64_t v)
+{
+    if (v <= 0) return 0u;
+    const uint64_t u = (uint64_t)v;
+    return (uint32_t)((u + 0xffffffffULL) >> 32);
+}
+
+static inline int sheng_dp_tu_param_cmp(int64_t a, int64_t b)
+{
+    const int64_t d = (a >= b) ? (a - b) : (b - a);
+    if (d <= (int64_t)0x8000) return 0; // equal within ~1e-5 (Linux _tu_param_compare)
+    return (a > b) ? 1 : 2;
+}
+
+// Port of mainline Linux drivers/gpu/drm/msm/dp/dp_ctrl.c:_dp_ctrl_calc_tu() (24bpp RGB, SST,
+// synchronous clock): searches tu_size in [32..64] and (u, l) in [1..15] while strictly enforcing
+// n_err >= 0 and n_n_err >= 0 so the DP TX video FIFO never overflows mid-scanline.
 static inline int sheng_dp_calc_tu(const struct ShengDpTiming *m, uint32_t link_rate_khz,
                                    uint8_t lanes, struct ShengDpTuParams *out)
 {
-    if (!m || !out || !m->pixel_clock_khz || !link_rate_khz || !lanes) return 0;
+    if (!m || !out || !m->pixel_clock_khz || !m->h_active || !link_rate_khz || !lanes || lanes > 4u) return 0;
     memset(out, 0, sizeof(*out));
-    const uint32_t tu_size = 64u;
     const uint64_t pclk_bytes = (uint64_t)m->pixel_clock_khz * 3ULL;
     const uint64_t link_bytes = (uint64_t)link_rate_khz * (uint64_t)lanes;
     if (pclk_bytes >= link_bytes) return 0;
 
-    uint32_t valid_upper = 32u;
-    uint32_t vb2 = 0u;
-    const uint64_t num = (uint64_t)tu_size * pclk_bytes;
-    const uint32_t fl = (uint32_t)(num / link_bytes);
-    const uint64_t rem = num % link_bytes;
-    if (rem == 0ULL) {
-        valid_upper = fl ? fl : 1u;
-    } else {
-        valid_upper = (fl + 1u <= tu_size) ? (fl + 1u) : tu_size;
-        const uint32_t valid_lower = fl ? fl : 1u;
-        uint32_t best_u = 1u, best_l = 1u;
-        uint64_t best_err = ~0ULL;
-        for (uint32_t u = 1u; u <= 15u; ++u) {
-            for (uint32_t l = 1u; l <= 15u; ++l) {
-                const uint64_t lhs = (uint64_t)u * link_bytes;
-                const uint64_t rhs = (uint64_t)(u + l) * rem;
-                const uint64_t diff = (lhs >= rhs) ? (lhs - rhs) : (rhs - lhs);
-                const uint64_t err = diff / (u + l);
-                if (err < best_err) {
-                    best_err = err;
-                    best_u = u;
-                    best_l = l;
-                    if (diff == 0ULL) break;
-                }
-            }
-        }
-        vb2 = 1u | (valid_lower << 1) | (best_u << 16) | (best_l << 20);
+    const int64_t fp_one = (int64_t)(UINT64_C(1) << 32);
+    const int64_t lclk_fp = sheng_dp_fp_from_frac((int64_t)link_rate_khz, 1000);
+    const int64_t pclk_fp = sheng_dp_fp_from_frac((int64_t)m->pixel_clock_khz, 1000);
+    const int64_t lwidth_fp = sheng_dp_fp_from_frac((int64_t)m->h_active, 1);
+    const int64_t hbp_fp = sheng_dp_fp_from_frac((int64_t)m->h_blank, 1);
+    const int64_t lanes_fp = sheng_dp_fp_from_frac((int64_t)lanes, 1);
+    const int64_t bpp_bytes_fp = sheng_dp_fp_from_frac(3, 1); // 24bpp / 8 = 3 bytes/px
+    const int64_t inv_bpp_fp = sheng_dp_fp_from_frac(1, 3);   // 8 / 24
+    const int64_t lclk_over_pclk_fp = sheng_dp_fp_div(lclk_fp, pclk_fp);
+
+    int64_t ratio_fp = sheng_dp_fp_div(sheng_dp_fp_div(sheng_dp_fp_mul(pclk_fp, bpp_bytes_fp), lanes_fp), lclk_fp);
+    const int64_t orig_ratio_fp = ratio_fp;
+    if (ratio_fp <= 0 || ratio_fp >= fp_one) return 0;
+
+    if ((m->h_active % lanes) != 0u && sheng_dp_fp2u32(ratio_fp) == 0u) {
+        ratio_fp = sheng_dp_fp_mul(ratio_fp, sheng_dp_fp_from_frac(1001, 1000));
+        if (sheng_dp_fp2u32(ratio_fp) != 0u) ratio_fp = fp_one;
     }
 
-    uint32_t delay_start = (tu_size > valid_upper ? (tu_size - valid_upper) : 0u) + 8u;
-    if (delay_start < 16u) delay_start = 16u;
-    const uint64_t hblank_link = ((uint64_t)m->h_blank * link_rate_khz) / m->pixel_clock_khz;
-    if (hblank_link > 8u && delay_start > hblank_link - 4u) {
-        delay_start = (uint32_t)(hblank_link - 4u);
+    const uint32_t init_extra_buf = sheng_dp_fp2u32_ceil(sheng_dp_fp_mul(sheng_dp_fp_from_frac(4, 1), lclk_over_pclk_fp));
+
+    int64_t err_fp = sheng_dp_fp_from_frac(1000, 1);
+    uint32_t tu_size_desired = 64u;
+    for (uint32_t tu_sz = 32u; tu_sz <= 64u; ++tu_sz) {
+        const int64_t t2 = sheng_dp_fp_mul(ratio_fp, sheng_dp_fp_from_frac((int64_t)tu_sz, 1));
+        const uint32_t c = sheng_dp_fp2u32_ceil(t2);
+        const int64_t n_err = sheng_dp_fp_from_frac((int64_t)c, 1) - t2;
+        if (n_err < err_fp) {
+            err_fp = n_err;
+            tu_size_desired = tu_sz;
+        }
     }
+
+    uint32_t valid_boundary_link = sheng_dp_fp2u32_ceil(
+        sheng_dp_fp_mul(ratio_fp, sheng_dp_fp_from_frac((int64_t)tu_size_desired, 1)));
+    const int64_t lwidth_bytes_fp = sheng_dp_fp_mul(lwidth_fp, bpp_bytes_fp);
+    const int64_t n_tus_fp = sheng_dp_fp_div(lwidth_bytes_fp, sheng_dp_fp_from_frac((int64_t)valid_boundary_link, 1));
+    uint32_t n_tus = sheng_dp_fp2u32(n_tus_fp);
+    if (((uint64_t)n_tus_fp & 0xffffffffULL) > 0xfffff000ULL) ++n_tus;
+    const uint32_t even_legacy = ((n_tus % lanes) == 0u) ? 1u : 0u;
+
+    const int64_t ex_bytes_fp = sheng_dp_fp_mul(
+        sheng_dp_fp_from_frac((int64_t)(n_tus + 1u), 1),
+        sheng_dp_fp_from_frac((int64_t)valid_boundary_link, 1) -
+            sheng_dp_fp_mul(orig_ratio_fp, sheng_dp_fp_from_frac((int64_t)tu_size_desired, 1)));
+    const uint32_t extra_bytes = (sheng_dp_fp2u32(ex_bytes_fp) && ex_bytes_fp > 0) ? sheng_dp_fp2u32_ceil(ex_bytes_fp) : 0u;
+    const int64_t ex_pclk_fp = sheng_dp_fp_mul(sheng_dp_fp_from_frac((int64_t)extra_bytes, 1), inv_bpp_fp);
+    const uint32_t extra_pclk = (sheng_dp_fp2u32(ex_bytes_fp) && ex_pclk_fp > 0) ? sheng_dp_fp2u32_ceil(ex_pclk_fp) : sheng_dp_fp2u32(ex_pclk_fp);
+    const int64_t ex_lclk_fp = sheng_dp_fp_mul(sheng_dp_fp_from_frac((int64_t)extra_pclk, 1), lclk_over_pclk_fp);
+    const uint32_t extra_pclk_lclk = (ex_lclk_fp > 0) ? sheng_dp_fp2u32_ceil(ex_lclk_fp) : 0u;
+    uint32_t delay_start_link = extra_pclk_lclk + (tu_size_desired - valid_boundary_link) + init_extra_buf;
+
+    const int64_t resulting_valid_fp = sheng_dp_fp_from_frac((int64_t)valid_boundary_link, 1);
+    const int64_t ratio_by_tu_fp = sheng_dp_fp_mul(ratio_fp, sheng_dp_fp_from_frac((int64_t)tu_size_desired, 1));
+    const int64_t hbp_time_fp = sheng_dp_fp_div(hbp_fp - sheng_dp_fp_from_frac(4, 1), pclk_fp);
+    const int64_t ds_time_fp = sheng_dp_fp_div(sheng_dp_fp_from_frac((int64_t)delay_start_link, 1), lclk_fp);
+    uint32_t min_hblank_violated = (sheng_dp_tu_param_cmp(hbp_time_fp, ds_time_fp) == 2) ? 1u : 0u;
+    if (sheng_dp_tu_param_cmp(sheng_dp_fp_div(lwidth_fp, pclk_fp), ds_time_fp) == 2) min_hblank_violated = 1u;
+
+    int64_t diff_abs_fp = resulting_valid_fp - ratio_by_tu_fp;
+    if (diff_abs_fp < 0) diff_abs_fp = -diff_abs_fp;
+    if (sheng_dp_fp2u32(diff_abs_fp) == 0u && diff_abs_fp <= (int64_t)0xffff) diff_abs_fp = 0;
+
+    uint32_t boundary_mod_en = 0u;
+    uint32_t upper_cnt = 0u, lower_cnt = 0u, valid_lower = 0u;
+    uint32_t even_bf = 0u;
+    const uint32_t n_symbols = sheng_dp_fp2u32_ceil(lwidth_bytes_fp);
+
+    if (diff_abs_fp != 0 || min_hblank_violated != 0u) {
+        for (uint32_t extra_pix = 4u; extra_pix >= 1u; --extra_pix) {
+            err_fp = sheng_dp_fp_from_frac(1000, 1);
+            const uint32_t ebm = sheng_dp_fp2u32_ceil(
+                sheng_dp_fp_mul(sheng_dp_fp_from_frac((int64_t)extra_pix, 1), lclk_over_pclk_fp));
+            uint32_t mod_lower_err = 0u;
+
+            for (uint32_t tu_sz = 32u; tu_sz <= 64u; ++tu_sz) {
+                const int64_t tu_sz_fp = sheng_dp_fp_from_frac((int64_t)tu_sz, 1);
+                const int64_t ratio_tu_fp = sheng_dp_fp_mul(ratio_fp, tu_sz_fp);
+                const int64_t orig_ratio_tu_fp = sheng_dp_fp_mul(orig_ratio_fp, tu_sz_fp);
+                const uint32_t new_vb = sheng_dp_fp2u32_ceil(ratio_tu_fp);
+                if (new_vb <= 1u) continue;
+
+                for (uint32_t u = 1u; u <= 15u; ++u) {
+                    for (uint32_t l = 1u; l <= 15u; ++l) {
+                        const int64_t avg2_fp = sheng_dp_fp_from_frac(
+                            (int64_t)(u * new_vb + l * (new_vb - 1u)), (int64_t)(u + l));
+                        const int64_t n_err_fp = avg2_fp - ratio_tu_fp;
+                        if (n_err_fp < 0) continue;
+
+                        const int64_t nt_fp = sheng_dp_fp_div(lwidth_bytes_fp, avg2_fp);
+                        uint32_t nt = sheng_dp_fp2u32(nt_fp);
+                        if (((uint64_t)nt_fp & 0xffffffffULL) > 0xfffff000ULL) ++nt;
+
+                        const int64_t rem_sym_fp = sheng_dp_fp_div(
+                            sheng_dp_fp_from_frac((int64_t)n_symbols, 1) -
+                                sheng_dp_fp_mul(sheng_dp_fp_from_frac((int64_t)nt, 1), avg2_fp),
+                            lanes_fp);
+                        const uint32_t nt_lane = nt / lanes;
+                        const uint32_t paired = nt_lane / (u + l);
+                        const uint32_t rem_tus = nt_lane - paired * (u + l);
+                        const uint32_t rem_u = (rem_tus > u) ? u : rem_tus;
+                        const uint32_t rem_l = (rem_tus > u) ? (rem_tus - u) : 0u;
+                        const int64_t tot_valid_fp = sheng_dp_fp_from_frac(
+                            (int64_t)(paired * (u * new_vb + l * (new_vb - 1u)) +
+                                      rem_u * new_vb + rem_l * (new_vb - 1u)), 1);
+
+                        int64_t eff_fp = 0;
+                        if (rem_sym_fp != 0) {
+                            const int64_t last_part_fp = sheng_dp_fp_div(rem_sym_fp, tu_sz_fp);
+                            const int64_t denom_fp = sheng_dp_fp_from_frac((int64_t)nt_lane, 1) + last_part_fp;
+                            if (denom_fp > 0) eff_fp = sheng_dp_fp_div(tot_valid_fp + rem_sym_fp, denom_fp);
+                        } else if (nt_lane > 0u) {
+                            eff_fp = sheng_dp_fp_div(tot_valid_fp, sheng_dp_fp_from_frac((int64_t)nt_lane, 1));
+                        }
+                        const int64_t nn_err_fp = eff_fp - ratio_tu_fp;
+                        if (nn_err_fp < 0) continue;
+
+                        const uint32_t even_d = ((nt % lanes) == 0u) ? 1u : 0u;
+                        const uint32_t nt_incl = sheng_dp_fp2u32_ceil(nt_fp);
+                        const int64_t t1_fp = sheng_dp_fp_mul(sheng_dp_fp_from_frac((int64_t)nt_incl, 1),
+                                                              avg2_fp - orig_ratio_tu_fp);
+                        const int64_t t2_fp = sheng_dp_fp_mul(sheng_dp_fp_from_frac((int64_t)(u * lanes), 1),
+                                                              sheng_dp_fp_from_frac((int64_t)new_vb, 1) - orig_ratio_tu_fp);
+                        const uint32_t ex_b = sheng_dp_fp2u32_ceil(t1_fp) + sheng_dp_fp2u32_ceil(t2_fp);
+                        const uint32_t ex_p = sheng_dp_fp2u32_ceil(
+                            sheng_dp_fp_mul(sheng_dp_fp_from_frac((int64_t)ex_b, 1), inv_bpp_fp));
+                        const uint32_t ex_l = sheng_dp_fp2u32_ceil(
+                            sheng_dp_fp_mul(sheng_dp_fp_from_frac((int64_t)ex_p, 1), lclk_over_pclk_fp));
+                        const uint32_t ds_tmp = ex_l + (tu_sz - new_vb + 1u) + ebm;
+                        const int64_t ds_tmp_time = sheng_dp_fp_div(sheng_dp_fp_from_frac((int64_t)ds_tmp, 1), lclk_fp);
+
+                        const int c1 = (sheng_dp_tu_param_cmp(nn_err_fp, diff_abs_fp) == 2);
+                        const int c2 = (sheng_dp_tu_param_cmp(nn_err_fp, err_fp) == 2);
+                        const int c3 = (sheng_dp_tu_param_cmp(hbp_time_fp, ds_tmp_time) != 2);
+
+                        if ((even_d == 1u || (even_bf == 0u && even_legacy == 0u)) &&
+                            c2 && (c1 || min_hblank_violated == 1u) && c3 && ds_tmp <= 1023u) {
+                            upper_cnt = u;
+                            lower_cnt = l;
+                            err_fp = nn_err_fp;
+                            boundary_mod_en = 1u;
+                            tu_size_desired = tu_sz;
+                            valid_boundary_link = new_vb;
+                            valid_lower = new_vb - 1u;
+                            even_bf = 1u;
+                            delay_start_link = ds_tmp;
+                        } else if (mod_lower_err == 0u && c1) {
+                            mod_lower_err = 1u;
+                        }
+                    }
+                }
+            }
+            if (boundary_mod_en || mod_lower_err == 0u) break;
+        }
+    }
+
+    if (delay_start_link > 1023u) delay_start_link = 1023u;
+    const uint32_t vb2 = boundary_mod_en
+        ? (1u | (valid_lower << 1) | (upper_cnt << 16) | (lower_cnt << 20))
+        : 0u;
 
     const uint32_t nvid = 0x8000u;
     const uint32_t mvid = (uint32_t)(((uint64_t)m->pixel_clock_khz * nvid + (link_rate_khz / 2u)) / link_rate_khz);
 
-    out->tu_size = tu_size;
-    out->valid_upper = valid_upper;
-    out->delay_start = delay_start;
-    out->valid_boundary = (delay_start << 16) | valid_upper;
+    out->tu_size = tu_size_desired;
+    out->valid_upper = valid_boundary_link;
+    out->delay_start = delay_start_link;
+    out->valid_boundary = (delay_start_link << 16) | valid_boundary_link;
     out->valid_boundary2 = vb2;
     out->mvid = mvid;
     out->nvid = nvid;
@@ -842,6 +1043,22 @@ static inline int sheng_dp_dpcd_parse(const uint8_t dpcd[16], struct ShengDpDpcd
     out->tps3_supported = (dpcd[2] >> 6) & 1u;
     out->tps4_supported = (dpcd[3] >> 7) & 1u;
     out->downspread = dpcd[3] & 1u;
+    out->downstream_present = dpcd[5] & 1u;
+    return 1;
+}
+
+// Decides whether a discovered DP peer represents a live powered display rather than an
+// idle/unpowered USB-C-to-DP adapter/branch chip (which answers DPCD but has no EDID or sink).
+static inline int sheng_dp_sink_ready_for_display(uint8_t dp_level, uint8_t dpcd_ok,
+                                                  uint8_t downstream_present, uint8_t sink_count,
+                                                  uint8_t edid_valid, uint8_t edid_mode_count,
+                                                  int force_probe)
+{
+    if (!dpcd_ok) return 0;
+    if (force_probe) return 1;
+    if (downstream_present && sink_count == 0u) return 0;
+    if (dp_level >= 3u) return (edid_valid != 0u && edid_mode_count > 0u) ? 1 : 0;
+    if (dp_level == 2u) return (sink_count > 0u || (edid_valid != 0u && edid_mode_count > 0u)) ? 1 : 0;
     return 1;
 }
 
@@ -1003,25 +1220,33 @@ static inline int sheng_dp_dpu_plan_mode(const struct ShengDpTiming *m,
     const uint32_t h = m->v_active;
     if (w < 320u || w > 3840u || (w & 1u) != 0u || h < 240u || h > 2160u) return 0;
 
-    const uint8_t dual = (w > 2560u) ? 1u : 0u;
+    // SM8550 DPU 9.0 single LM handles up to 2560 px wide AND <= ~300 MHz pclk (UEFI MDP_CLK
+    // floor is ~345-460 MHz). Enable dual-LM (DMA4+DMA5 -> LM4+LM5 -> PP4+PP5 -> MERGE_3D_2)
+    // whenever width > 2560 OR pixel_clock_khz > 300000 (e.g. 2560x1440@120/144, 3840x2160@60).
+    const uint8_t dual = (w > 2560u || m->pixel_clock_khz > 300000u) ? 1u : 0u;
     const uint32_t slice_left = dual ? (w / 2u) : w;
     const uint32_t slice_right = dual ? (w - slice_left) : 0u;
 
-    // SM8550 widebus=1 (2 px/clk) INTF_0 timing (verified against Linux dpu_hw_intf.c)
-    const uint32_t h_act = w / 2u;
-    const uint32_t h_fp  = m->h_front_porch / 2u;
-    const uint32_t h_sw  = m->h_sync_width / 2u;
-    const uint32_t h_blank_half = m->h_blank / 2u;
-    const uint32_t h_bp  = (h_blank_half > h_fp + h_sw) ? (h_blank_half - h_fp - h_sw) : 8u;
-    const uint32_t h_tot = h_act + h_fp + h_sw + h_bp;
-    const uint32_t v_tot = h + m->v_blank;
-    const uint32_t v_bp  = (m->v_blank > (uint32_t)m->v_front_porch + m->v_sync_width)
+    // SM8550 INTF_DP widebus=1 (2 px/clk) timing (verified against Linux dpu_encoder_phys_vid.c
+    // drm_mode_to_intf_timing_params + dpu_hw_intf.c dpu_hw_intf_setup_timing_engine):
+    // shift front porches into back porches (align active window to bottom-right), then halve H.
+    const uint32_t h_bp_raw = (m->h_blank > (uint32_t)m->h_front_porch + m->h_sync_width)
+        ? ((uint32_t)m->h_blank - m->h_front_porch - m->h_sync_width) : 16u;
+    const uint32_t v_bp_raw = (m->v_blank > (uint32_t)m->v_front_porch + m->v_sync_width)
         ? ((uint32_t)m->v_blank - m->v_front_porch - m->v_sync_width) : 4u;
+    const uint32_t h_act = w >> 1;
+    const uint32_t h_bp  = (h_bp_raw + m->h_front_porch) >> 1;
+    const uint32_t h_fp  = 0u;
+    const uint32_t h_sw  = (uint32_t)m->h_sync_width >> 1;
+    const uint32_t h_tot = h_act + h_bp + h_fp + h_sw;
+    const uint32_t v_bp  = v_bp_raw + m->v_front_porch;
+    const uint32_t v_fp  = 0u;
+    const uint32_t v_tot = h + v_bp + m->v_sync_width + v_fp;
 
     const uint32_t h_start = h_sw + h_bp;
     const uint32_t h_end   = h_start + h_act - 1u;
     const uint32_t disp_vstart = ((uint32_t)m->v_sync_width + v_bp) * h_tot + h_start;
-    const uint32_t disp_vend   = (v_tot - m->v_front_porch) * h_tot - h_fp - 1u;
+    const uint32_t disp_vend   = (v_tot - v_fp) * h_tot - h_fp - 1u;
     const uint32_t act_vstart  = disp_vstart;
     const uint32_t act_vend    = act_vstart + h * h_tot - 1u;
 
@@ -1092,10 +1317,11 @@ static inline size_t sheng_dp_format_status(char *out, size_t cap,
         if (n > 0) pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
     }
 
-    if (pos + 1u < cap && (s->dpu_active || s->dpu_flips || s->ext_vblanks)) {
+    if (pos + 1u < cap && (s->dpu_active || s->dpu_flips || s->ext_vblanks || s->ext_underruns)) {
         n = snprintf(out + pos, cap - pos,
-                     "dpu active=%u dual=%u flips=%u frames=%u vblanks=%u\n",
-                     s->dpu_active, s->dpu_dual, s->dpu_flips, s->dpu_frames, s->ext_vblanks);
+                     "dpu active=%u dual=%u flips=%u frames=%u vblanks=%u ur=%u\n",
+                     s->dpu_active, s->dpu_dual, s->dpu_flips, s->dpu_frames,
+                     s->ext_vblanks, s->ext_underruns);
         if (n > 0) pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
     }
 

@@ -180,10 +180,22 @@ static void test_dpcd_and_edid(void)
     dpcd[1] = 0x1eu; // HBR3 8.1 Gbps
     dpcd[2] = 0xc4u; // enhanced + TPS3 + 4 lanes
     dpcd[3] = 0x81u; // TPS4 + downspread
+    dpcd[5] = 0x01u; // DWN_STRM_PORT_PRESENT (branch/adapter)
     struct ShengDpDpcdCaps caps;
     CHECK(sheng_dp_dpcd_parse(dpcd, &caps) == 1);
     CHECK(caps.rev == 0x14u && caps.max_link_rate_khz == 810000u && caps.max_lanes == 4u);
     CHECK(caps.enhanced_frame == 1u && caps.tps3_supported == 1u && caps.tps4_supported == 1u && caps.downspread == 1u);
+    CHECK(caps.downstream_present == 1u);
+
+    // Unpowered / idle C-to-DP adapter sink readiness gate
+    CHECK(sheng_dp_sink_ready_for_display(3u, 1u, 0u, 1u, 0u, 0u, 0) == 0); // dp=3, dpcd=1, edid=0 -> reject
+    CHECK(sheng_dp_sink_ready_for_display(3u, 1u, 1u, 0u, 1u, 4u, 0) == 0); // branch with sink_count=0 -> reject
+    CHECK(sheng_dp_sink_ready_for_display(3u, 1u, 0u, 1u, 1u, 4u, 0) == 1); // powered monitor with EDID -> accept
+    CHECK(sheng_dp_sink_ready_for_display(3u, 1u, 1u, 1u, 1u, 4u, 0) == 1); // branch with sink_count=1 + EDID -> accept
+    CHECK(sheng_dp_sink_ready_for_display(3u, 1u, 0u, 0u, 0u, 0u, 1) == 1); // explicit force_probe -> accept
+    CHECK(sheng_dp_sink_ready_for_display(2u, 1u, 1u, 0u, 0u, 0u, 0) == 0); // dp=2 idle branch -> reject
+    CHECK(sheng_dp_sink_ready_for_display(2u, 1u, 0u, 1u, 0u, 0u, 0) == 1); // dp=2 TPG with sink=1 -> accept
+    CHECK(sheng_dp_sink_ready_for_display(3u, 0u, 0u, 1u, 1u, 4u, 1) == 0); // dpcd=0 always rejected
 
     // Invalid DPCD (0 lanes or 0 rate)
     dpcd[2] = 0x80u;
@@ -259,11 +271,14 @@ static void test_dpcd_and_edid(void)
     snap.lane_map = SHENG_DP_LANE_MAP_STRAIGHT; snap.tpg_enabled = 1u; snap.mainlink_ready = 1u;
     snap.edid = info;
     snap.edid_bytes = 128u;
+    snap.dpu_active = 1u;
+    snap.ext_underruns = 7u;
     char full[1024];
     const size_t n = sheng_dp_format_status(full, sizeof(full), &snap);
     CHECK(n > 0u && n < sizeof(full));
     CHECK(strstr(full, "mode[0] 1920x1080@60") != NULL);
     CHECK(strstr(full, "link trained=1") != NULL);
+    CHECK(strstr(full, "ur=7") != NULL);
     char tiny[24];
     const size_t nt = sheng_dp_format_status(tiny, sizeof(tiny), &snap);
     CHECK(nt < sizeof(tiny) && tiny[sizeof(tiny) - 1] == '\0');
@@ -313,14 +328,44 @@ static void test_phase2_link_math_and_training(void)
     CHECK(sheng_dp_pick_best_mode(&ed, 4u, 540000u, &picked) == 1);
     CHECK(picked.h_active == 3840u && picked.v_active == 2160u);
 
-    // TU / MVID / NVID math across 1080p60, 1440p60, 4K60
+    // Exact Linux mainline _dp_ctrl_calc_tu math across 1080p60, 1440p60/120/144, 4K60:
+    // strictly enforces non-negative TU error (prevents DP TX FIFO overflow / vertical stripe).
+    struct ShengDpTiming qhd60_sky = {241700u, 2560, 160, 48, 32, 1440, 41, 3, 5, 60, 0, 1, 1};
+    struct ShengDpTiming qhd120    = {497750u, 2560, 160, 48, 32, 1440, 85, 3, 5, 120, 0, 1, 0};
+    struct ShengDpTiming qhd144    = {590970u, 2560, 120, 40, 32, 1440, 91, 3, 5, 144, 0, 1, 0};
+    struct TuCase { const struct ShengDpTiming *m; uint32_t rate; uint8_t lanes; uint32_t exp_tu; uint32_t exp_vb; uint32_t exp_ds; };
+    const struct TuCase cases[] = {
+        {&fhd,       162000u, 4u, 32u, 22u, 15u},
+        {&fhd,       270000u, 2u, 40u, 33u, 15u},
+        {&qhd60_sky, 540000u, 4u, 34u, 12u, 44u},
+        {&qhd60_sky, 270000u, 4u, 34u, 23u, 21u},
+        {&qhd120,    540000u, 4u, 37u, 26u, 25u},
+        {&qhd144,    540000u, 4u, 32u, 27u, 15u},
+        {&uhd,       540000u, 4u, 36u, 27u, 18u},
+    };
     struct ShengDpTuParams tu;
-    CHECK(sheng_dp_calc_tu(&fhd, 270000u, 2u, &tu) == 1);
-    CHECK(tu.tu_size == 64u && tu.nvid == 0x8000u);
-    CHECK(tu.valid_upper >= 50u && tu.valid_upper <= 56u); // 64 * 148500*3 / 540000 = 52.8 -> 53
-    CHECK(tu.delay_start >= 16u && tu.mvid == 18022u);     // 148500*32768/270000 = 18022.4
-    CHECK(sheng_dp_calc_tu(&uhd, 540000u, 4u, &tu) == 1);
-    CHECK(tu.valid_upper >= 47u && tu.valid_upper <= 49u); // 64 * 533250*3 / 2160000 = 47.4 -> 48
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        CHECK(sheng_dp_calc_tu(cases[i].m, cases[i].rate, cases[i].lanes, &tu) == 1);
+        CHECK(tu.tu_size == cases[i].exp_tu);
+        CHECK(tu.valid_upper == cases[i].exp_vb);
+        CHECK(tu.delay_start == cases[i].exp_ds);
+        CHECK(tu.nvid == 0x8000u);
+        const uint64_t r_num = (uint64_t)cases[i].m->pixel_clock_khz * 3ULL;
+        const uint64_t r_den = (uint64_t)cases[i].rate * cases[i].lanes;
+        if (tu.valid_boundary2 & 1u) {
+            const uint32_t vb_low = (tu.valid_boundary2 >> 1) & 0x7fu;
+            const uint32_t u_cnt  = (tu.valid_boundary2 >> 16) & 0x0fu;
+            const uint32_t l_cnt  = (tu.valid_boundary2 >> 20) & 0x0fu;
+            CHECK(u_cnt >= 1u && l_cnt >= 1u);
+            CHECK(vb_low + 1u == tu.valid_upper);
+            const uint64_t avg_num = (uint64_t)tu.valid_upper * u_cnt + (uint64_t)vb_low * l_cnt;
+            const uint64_t avg_den = (uint64_t)(u_cnt + l_cnt);
+            CHECK(avg_num * r_den >= r_num * tu.tu_size * avg_den);
+        } else {
+            CHECK((uint64_t)tu.valid_upper * r_den >= r_num * tu.tu_size);
+        }
+    }
+    CHECK(sheng_dp_calc_tu(&fhd, 270000u, 2u, &tu) == 1 && tu.mvid == 18022u);
     CHECK(sheng_dp_calc_tu(&uhd, 162000u, 2u, &tu) == 0);  // oversubscribed must fail
 
     // CR / EQ / swing-pre adjustment
@@ -352,14 +397,15 @@ static void test_phase3_dpu_pipeline_plan(void)
     CHECK(SHENG_DPU_PP4 == 0x6e000u);
     CHECK(SHENG_DPU_PP5 == 0x6f000u);
 
-    // CEA-861 1080p60 single-LM widebus (hAct=960, hFp=44, hSw=22, hBp=74 -> hTot=1100=0x44c, hStart=96=0x60, hEnd=1055=0x41f)
+    // CEA-861 1080p60 single-LM widebus with Linux DP bottom-right porch shift:
+    // h_bp_raw=148, h_fp_raw=88 -> h_bp=(148+88)>>1=118, h_sw=22, h_act=960 -> h_tot=1100=0x44c, h_start=140=0x8c, h_end=1099=0x44b
     struct ShengDpTiming fhd = {148500u, 1920, 280, 88, 44, 1080, 45, 4, 5, 60, 0, 0, 1};
     struct ShengDpDpuPlan plan;
     CHECK(sheng_dp_dpu_plan_mode(&fhd, &plan) == 1);
     CHECK(plan.dual_lm == 0u && plan.slice_left == 1920u && plan.slice_right == 0u);
     CHECK(plan.h_total_wide == 1100u && plan.v_total == 1125u);
     CHECK(plan.hsync_ctl == 0x044c0016u);
-    CHECK(plan.disp_hctl == 0x041f0060u);
+    CHECK(plan.disp_hctl == 0x044b008cu);
     CHECK(plan.vsync_per_f0 == 1125u * 1100u);
     CHECK(plan.vsync_pw_f0 == 5u * 1100u);
     CHECK(plan.fetch_pipe_active == (1u << 4)); // DMA4 only, never touches DMA0..3 (bits 0..3)
@@ -369,10 +415,16 @@ static void test_phase3_dpu_pipeline_plan(void)
     CHECK((plan.ctl_flush_start & SHENG_DPU_FLUSH_DMA5) == 0u);
     CHECK((plan.ctl_flush_flip & (SHENG_DPU_FLUSH_INTF | SHENG_DPU_FLUSH_PERIPH)) == 0u);
 
-    // 2560x1440@60 boundary stays single-LM
+    // 2560x1440@60 (<= 300 MHz) stays single-LM; 2560x1440@120/144 (> 300 MHz) switches to dual-LM
     struct ShengDpTiming qhd = {241500u, 2560, 160, 48, 32, 1440, 41, 3, 5, 60, 0, 1, 1};
     CHECK(sheng_dp_dpu_plan_mode(&qhd, &plan) == 1);
     CHECK(plan.dual_lm == 0u && plan.slice_left == 2560u && plan.pol_ctl == 2u);
+    struct ShengDpTiming qhd120 = {497750u, 2560, 160, 48, 32, 1440, 85, 3, 5, 120, 0, 1, 0};
+    CHECK(sheng_dp_dpu_plan_mode(&qhd120, &plan) == 1);
+    CHECK(plan.dual_lm == 1u && plan.slice_left == 1280u && plan.slice_right == 1280u && plan.merge_3d_active == (1u << 2));
+    struct ShengDpTiming qhd144 = {590970u, 2560, 120, 40, 32, 1440, 91, 3, 5, 144, 0, 1, 0};
+    CHECK(sheng_dp_dpu_plan_mode(&qhd144, &plan) == 1);
+    CHECK(plan.dual_lm == 1u && plan.slice_left == 1280u && plan.slice_right == 1280u && plan.merge_3d_active == (1u << 2));
 
     // 3840x2160@60 switches to dual-LM (DMA4+DMA5, LM4+LM5, MERGE_3D_2)
     struct ShengDpTiming uhd = {533250u, 3840, 160, 48, 32, 2160, 62, 3, 5, 60, 0, 1, 1};

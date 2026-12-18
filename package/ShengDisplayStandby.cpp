@@ -1264,6 +1264,12 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) {
     // A screen already off before the sleep began entered its standby awake: kern.unixnu_panel_bias_sleep=1 takes the bias off now
     // (the panel is in SLEEP_IN and the worker idle; only the rails and the reset move).
     if (st->state == SHENG_DISP_STATE_ASLEEP && sheng_panel_power_wanted(1)) (void)sheng_panel_power_off();
+    // If display standby ran earlier while external DP (INTF_0) was active, DISP_CC gating was deferred;
+    // now that sheng_dp_sleep_quiesce() has stopped INTF_0, gate DISP_CC before deep sleep.
+    if (st->state == SHENG_DISP_STATE_ASLEEP && st->mode >= SHENG_DISP_MODE_CLKGATE &&
+        !st->clocksGated && !(&sheng_dp_dpu_is_active && sheng_dp_dpu_is_active())) {
+        (void)gateDispCcClocks(st);
+    }
     IOLockUnlock(st->lock);
 }
 

@@ -70,6 +70,8 @@ bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) __attribute__(
 typedef void (*ShengExtVblankCb)(uint64_t absTime, uint64_t contTime, void *ctx);
 void sheng_ext_vblank_register(ShengExtVblankCb cb, void *ctx) __attribute__((weak_import));
 void sheng_ext_vblank_enable(bool on) __attribute__((weak_import));
+bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 
 IOService *sheng_external_display_allocate(void);
 void sheng_ext_display_stats(uint32_t out[12]);
@@ -818,10 +820,24 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         kickSwapQueue();
     }
 
+    static bool dispClockReady() {
+        if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) {
+            return false;
+        }
+        if (&sheng_display_standby_wait_awake) {
+            return sheng_display_standby_wait_awake();
+        }
+        return true;
+    }
+
     void kickOnce() {
         if (!logicalPM || !connected || transferred) return;
         const OriginalLegacySwapRequest *request = pendingSwapRequest();
         if (!request || !isValidated(request)) return;
+        if (!dispClockReady()) {
+            finishTransfer(request);
+            return;
+        }
 
         auto bytes = reinterpret_cast<const unsigned char *>(request);
         OSObject *surface = nullptr;
@@ -935,6 +951,10 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         __atomic_fetch_add(&gExtStats[11], 1u, __ATOMIC_RELAXED);
         if (plug) {
             if (connected) return;
+            if (!dispClockReady()) {
+                IOLog("sheng ext: skip plug while display clocks sleeping\n");
+                return;
+            }
             if (!publishEdidProperties()) {
                 IOLog("sheng ext: EDID properties failed\n");
                 return;
@@ -1157,7 +1177,7 @@ public:
     IOReturn setPowerState(unsigned long ordinal, IOService *device) override {
         if (!logicalPM) return IOMobileFramebufferLegacy::setPowerState(ordinal, device);
         if (ordinal > 1) return kIOReturnUnsupported;
-        if (connected) {
+        if (connected && dispClockReady()) {
             if (ordinal == 0) {
                 if (scratchIova) {
                     sheng_dp_dpu_flip(scratchIova, scratchStride, activeWidth, activeHeight, true);
@@ -1199,7 +1219,7 @@ public:
         gExtStats[3] = vsyncHz;
         gExtStats[4] = activeTimingID;
 
-        if (connected && timingChanged) {
+        if (connected && timingChanged && dispClockReady()) {
             if (fenceTimer) fenceTimer->cancelTimeout();
             if (latchTimer) latchTimer->cancelTimeout();
             fenceFor = nullptr;

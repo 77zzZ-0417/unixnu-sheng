@@ -64,9 +64,16 @@ for marker in ('kShengQmpV6DpSerdes', 'kShengDpSwingHbrRbr', 'kShengDpSwingHbr23
         raise SystemExit(f'FAIL: ShengQmpDpTables.h missing {marker!r}')
 
 bat_src = (PACKAGE / 'ShengBattery.cpp').read_text()
-for marker in ('sheng_dp_altmode_start', 'sheng_dp_altmode_receive', '32780u'):
+for marker in ('sheng_dp_altmode_start', 'sheng_dp_altmode_receive', '32780u', 'sheng_dp_is_active'):
     if marker not in bat_src:
         raise SystemExit(f'FAIL: ShengBattery.cpp missing {marker!r}')
+
+sleep_src = (PACKAGE / 'ShengSleep.cpp').read_text()
+for marker in ('sheng_dp_sleep_quiesce', 'sheng_dp_sleep_wake'):
+    if marker not in sleep_src:
+        raise SystemExit(f'FAIL: ShengSleep.cpp missing {marker!r}')
+if sleep_src.index('sheng_dp_sleep_quiesce()') > sleep_src.index('sheng_display_standby_sleep_quiesce()'):
+    raise SystemExit('FAIL: ShengSleep.cpp must call sheng_dp_sleep_quiesce() BEFORE sheng_display_standby_sleep_quiesce()')
 
 bl_src = (PACKAGE / 'AppleARMBacklight.cpp').read_text()
 for marker in ('sheng_i2c_hub2_xfer', 'addr == kAddress', 'hub2XferAction', 'loop->runAction'):
@@ -89,11 +96,19 @@ for marker in (
     'sheng_dp_dpu_flip',
     'sheng_dp_dpu_stop',
     'sheng_dp_dpu_is_active',
+    'sheng_dp_is_active',
+    'sheng_dp_sleep_quiesce',
+    'sheng_dp_sleep_wake',
+    'sheng_dp_sink_ready_for_display',
+    'sheng_ext_underrun_count',
+    '0x00000011u',
 ):
     if marker not in dp_src:
         raise SystemExit(f'FAIL: ShengDp.cpp missing Phase 3 {marker!r}')
 if '+ 0x700u' in dp_src:
     raise SystemExit('FAIL: ShengDp.cpp must NOT write SM8650 UCSC +0x700u on SM8550 DPU 9.0 (SSPP len=0x344)')
+if '0x01000011u' in dp_src or '(1u << 23)' in dp_src:
+    raise SystemExit('FAIL: ShengDp.cpp must NOT write non-Linux INTF_CONFIG bit 23 or INTF_CONFIG2 bit 24')
 
 standby_src = (PACKAGE / 'ShengDisplayStandby.cpp').read_text()
 for marker in (
@@ -102,6 +117,7 @@ for marker in (
     'sheng_ext_vblank_register',
     'sheng_ext_vblank_enable',
     'sheng_ext_vblank_count',
+    'sheng_ext_underrun_count',
     'sheng_dp_dpu_is_active',
 ):
     if marker not in standby_src:
@@ -121,6 +137,9 @@ for marker in (
     'native_legacy_ioav_color(2, 8, 0, 0, 0, 1,',
     'native_legacy_background_only_state',
     'native_legacy_surface_bounds_bpp',
+    'sheng_display_standby_wait_awake',
+    'sheng_system_sleeping',
+    'dispClockReady',
 ):
     if marker not in ext_src:
         raise SystemExit(f'FAIL: ShengExternalDisplay.cpp missing {marker!r}')
@@ -146,7 +165,7 @@ for marker in ('unixnu_dp_status', 'unixnu_dp_ctrl', 'd_dp_status[] BDE_DC', 'd_
 dwc3_path = ROOT / 'drivers/QcomDwc3/QcomDwc3.cpp'
 if dwc3_path.is_file():
     dwc3_src = dwc3_path.read_text()
-    for marker in ('qcom_ps5169_set_mode', 'qcom_qmp_set_dp_mode', 'gPhyMuxLock', 'gDpModeActive'):
+    for marker in ('qcom_ps5169_set_mode', 'qcom_qmp_set_dp_mode', 'gPhyMuxLock', 'gDpModeActive', 'gDpFourLane', 'gDpReverse'):
         if marker not in dwc3_src:
             raise SystemExit(f'FAIL: QcomDwc3.cpp missing {marker!r}')
 

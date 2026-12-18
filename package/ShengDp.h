@@ -43,7 +43,10 @@ void sheng_dp_dpu_stop(void);
 uint32_t sheng_dp_dpu_frame_count(void);
 bool sheng_dp_dpu_flush_pending(void);
 bool sheng_dp_dpu_is_active(void);
+bool sheng_dp_is_active(void);
 bool sheng_dp_set_sink_power(bool on);
+void sheng_dp_sleep_quiesce(void);
+void sheng_dp_sleep_wake(void);
 
 #ifdef __cplusplus
 }
