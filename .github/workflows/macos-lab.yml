@@ -238,7 +238,7 @@ jobs:
             --ram "${{ inputs.ram }}" \
             --gpu-backend native \
             --unixnu ../UniXNU \
-            --uefi ../uefi-sheng
+            --uefi ../uefi-sheng --skip-extract
 
       - name: Build root storage
         if: inputs.root_storage
