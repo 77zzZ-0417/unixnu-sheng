@@ -869,6 +869,13 @@ command = "python3 scripts/check-gpu-power-host.py"
 revision = "c5090d095923e7d5a8428c6df7c68df5ae3b04c4"
 result = "The Weather freeze code audit added a live-HFI GMU restart guard while retaining the published-service heartbeat MMIO gate. The host model passed 470 IFPC, GMU, LLCC, heartbeat, DCVS and ACD checks under ASan/UBSan. The related NativeMetal AIR v117, LRZ and Tier-2 ArgBuf changes passed their offline host tests. Hardware weather reproduction remains pending."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/GpuPowerProbe.cpp"
+command = "python3 scripts/check-gpu-power-host.py"
+revision = "72d21182479039ee92fb578f7781f4ea408d7939"
+result = "Reverted the c5090d0 gGpuHfiReady clause from liveGmuBlocksSwReset in gpuRestart() because gGpuHfiReady latches to 1 on initial gpuOn() HFI bring-up without a clear path, permanently blocking RBBM_SW_RESET_CMD even under gpu-ifpc=0 gpu-acd=0. check-gpu-power-host.py (470 gpu_ifpc_host checks plus new gpuRestart gate regression guard) and check-log-formats.py (139 IOLog literal checks) passed under ASan/UBSan. Not run on hardware."
+
 [[area]]
 id = "bluetooth"
 status = "device-verified"
