@@ -60,7 +60,6 @@ required = [
     'sheng_gpu_ifpc_fenced_mmio(',
     'sheng_gpu_ifpc_evaluate_restart(',
     'SHENG_GPU_RESTART_ALLOW_SW_RESET',
-    '__atomic_load_n(&gGpuHfiReady, __ATOMIC_ACQUIRE) != 0u',
     'notifyGpuSubmitWake(',
     'kDcvsSubmitWakeBit',
     'kDcvsColdWakeReadyBit',
@@ -150,6 +149,17 @@ acd_end = probe.index('void notifyAossAcd(', acd_start)
 acd_body = probe[acd_start:acd_end]
 if 'rc == -60' not in acd_body or 'timeouts >= 5u' not in acd_body:
     raise SystemExit('FAIL: aossAcdThread() must retry QMP -60 (ETIMEDOUT) up to 5 times')
+
+rst_start = probe.index('IOReturn gpuRestart(')
+rst_eval = probe.index('sheng_gpu_ifpc_evaluate_restart(', rst_start)
+rst_gate_expr = probe[rst_start:rst_eval]
+for needle in ('ifpcFlag(kIfpcFlagWanted)', 'ifpcFlag(kIfpcFlagEnabled)',
+               'gVoteInputs.enable_ifpc != 0u', 'gVoteInputs.enable_acd != 0u',
+               'native_gpu_acd[0] != 0'):
+    if needle not in rst_gate_expr:
+        raise SystemExit(f'FAIL: gpuRestart() liveGmuBlocksSwReset missing {needle!r}')
+if 'gGpuHfiReady' in rst_gate_expr:
+    raise SystemExit('FAIL: gpuRestart() must not unconditionally block RBBM_SW_RESET_CMD on gGpuHfiReady when gpu-ifpc=0 gpu-acd=0')
 
 print('PASS: GpuPowerProbe sleep quiesce, heartbeat MMIO gating, GPU LLCC, gpu-preempt=1, gop-timed-present=1, AOSS ACD retry, and runtime DCVS wiring')
 
