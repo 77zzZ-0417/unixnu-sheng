@@ -523,7 +523,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         if (!mfg[0]) { mfg[0] = 'D'; mfg[1] = 'P'; mfg[2] = 'X'; mfg[3] = 0; }
         if (!name[0]) strlcpy(name, "External DP", sizeof(name));
 
-        OSObject *color = native_legacy_ioav_color(2, 8, 0, 0, 0, 16, false, nullptr, nullptr, nullptr, nullptr);
+        // Use IOAV colorimetry 1 (standard 8-bit sRGB) rather than 16 (NativeRGB): on external
+        // displays (isMainDisplay() == false), macOS 27.3 QuartzCore maps Colorimetry=16 to
+        // RGBCalibrated_8bit (enum 13), setting supportsExtendedColors=1 and allocating 2-plane
+        // 10-bit 'b3a8' (MTLPixelFormatRGB10A8_2P_XR10 = 550), which NativeMetal does not map
+        // and causes WindowServer to abort. Colorimetry=1 selects RGB_8bit -> 32-bit 'BGRA' (80).
+        OSObject *color = native_legacy_ioav_color(2, 8, 0, 0, 0, 1, false, nullptr, nullptr, nullptr, nullptr);
         OSArray *colors = OSArray::withCapacity(1);
         OSArray *timingColors = OSArray::withCapacity(1);
         OSArray *timings = OSArray::withCapacity(modeCount);
@@ -823,8 +828,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         memcpy(&surface, bytes + kRequestSurfaces, sizeof(surface));
 
         if (!surface) {
+            uint32_t masks[3] = {};
+            memcpy(masks, bytes + kRequestMasks, sizeof(masks));
             transferred = true;
-            if (ensureScratch(activeWidth, activeHeight)) {
+            if (native_legacy_blank_state(masks[0], masks[1], masks[2]) &&
+                ensureScratch(activeWidth, activeHeight)) {
                 sheng_dp_dpu_flip(scratchIova, scratchStride, activeWidth, activeHeight, true);
                 shownSlot = -1;
                 __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
@@ -1259,13 +1267,14 @@ public:
                     const uint32_t fmt = native_legacy_surface_format(surface);
                     const uint32_t planes = native_legacy_surface_planes(surface);
                     const uint64_t stride = native_legacy_surface_stride(surface);
+                    const uint32_t bpp = extIsHalf(fmt, planes) ? 8u : 4u;
                     if (native_legacy_surface_width(surface) >= width &&
                         native_legacy_surface_height(surface) >= height &&
                         (extIsBgra(fmt, planes) || extIsHalf(fmt, planes)) &&
                         memory && memory->metaCast("IOMemoryDescriptor") &&
-                        native_legacy_surface_bounds(width, height, stride,
-                                                     native_legacy_surface_allocation(surface),
-                                                     memory->getLength())) {
+                        native_legacy_surface_bounds_bpp(width, height, bpp, stride,
+                                                         native_legacy_surface_allocation(surface),
+                                                         memory->getLength())) {
                         reason = 0;
                         accepted = true;
                     }
@@ -1275,9 +1284,13 @@ public:
                 for (unsigned off = kRequestOptions; off <= kRequestOptions + 8; off += 4) {
                     optsOk = optsOk && word(off) == 0;
                 }
+                const uint32_t bm0 = word(kRequestMasks);
+                const uint32_t bm1 = word(kRequestMasks + 4);
+                const uint32_t bm2 = word(kRequestMasks + 8);
                 if (!surfaces[1] && !surfaces[2] && !surfaces[3] && width && height && optsOk &&
                     word(kRequestDims) == width && word(kRequestDims + 4) == height &&
-                    native_legacy_blank_state(word(kRequestMasks), word(kRequestMasks + 4), word(kRequestMasks + 8))) {
+                    (native_legacy_blank_state(bm0, bm1, bm2) ||
+                     native_legacy_background_only_state(bm0, bm1, bm2))) {
                     reason = 0;
                     accepted = true;
                 }
@@ -1345,7 +1358,9 @@ public:
         uint16_t held = 0;
         memcpy(&held, self + kLegacySwapInfoHeld, 2);
         if (held) {
-            swapInfoWrite = (swapInfoWrite + 1) % kSwapInfoRing;
+            const unsigned next = (swapInfoWrite + 1u) % kSwapInfoRing;
+            if (next == swapInfoRead) swapInfoRead = (swapInfoRead + 1u) % kSwapInfoRing;
+            swapInfoWrite = next;
             return kIOReturnSuccess;
         }
         for (; swapInfoRead != swapInfoWrite; swapInfoRead = (swapInfoRead + 1) % kSwapInfoRing) {
@@ -1366,7 +1381,9 @@ public:
         unsigned count = 2;
         for (unsigned word = 0; word < 5u; ++word) {
             if (!((mask >> word) & 1u)) continue;
-            const uint64_t value = (word == 1u) ? (info->words[0] - last) : info->words[word];
+            const uint64_t value = (word == 1u)
+                ? ((last && info->words[0] >= last) ? (info->words[0] - last) : 0ull)
+                : info->words[word];
             const unsigned need = (mask >> 31) ? 2u : 1u;
             if (count + need > 12u) continue;
             if (need == 2u) {
@@ -1376,7 +1393,7 @@ public:
                 args[count++] = value;
             }
         }
-        memcpy(r + kNotifyLastTime, &info->words[0], 8);
+        if (info->words[0]) memcpy(r + kNotifyLastTime, &info->words[0], 8);
         return shengExtSendAsyncResult(reinterpret_cast<io_user_reference_t *>(r + kNotifyAsyncReference),
                                        kIOReturnSuccess, args, count, kIOUserNotifyOptionCanDrop);
     }

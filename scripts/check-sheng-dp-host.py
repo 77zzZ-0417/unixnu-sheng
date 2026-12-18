@@ -118,9 +118,14 @@ for marker in (
     'native_legacy_hotplug_notify',
     'extCleanDcachePoC',
     'sheng_external_display_allocate',
+    'native_legacy_ioav_color(2, 8, 0, 0, 0, 1,',
+    'native_legacy_background_only_state',
+    'native_legacy_surface_bounds_bpp',
 ):
     if marker not in ext_src:
         raise SystemExit(f'FAIL: ShengExternalDisplay.cpp missing {marker!r}')
+if 'native_legacy_ioav_color(2, 8, 0, 0, 0, 16,' in ext_src:
+    raise SystemExit('FAIL: ShengExternalDisplay.cpp must NOT use Colorimetry=16 (triggers b3a8/mtlFmt=550 crash on external display)')
 
 bld_src = (ROOT / 'scripts/build-gop-legacy-display-27.py').read_text()
 for marker in ('ShengExternalDisplay.cpp', '__ZTV20ShengExternalDisplay', '__GLOBAL__sub_I_ShengExternalDisplay.cpp'):
