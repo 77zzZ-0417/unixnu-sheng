@@ -176,7 +176,7 @@ jobs:
       - name: Build images
         id: build-images
         working-directory: device
-        run: scripts/package.sh --os macos-27 --uefi ../uefi-sheng --skip-extract
+        run: scripts/package.sh --os macos-27 --uefi ../uefi-sheng
       - name: Publish shader inventory
         if: always()
         uses: actions/upload-artifact@v4
