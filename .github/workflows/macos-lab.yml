@@ -83,6 +83,15 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
+      - name: Restore warm inputs from main builds
+        uses: actions/cache/restore@v4
+        with:
+          key: sheng-macos27-nativemetal-v2-16k-${{ runner.os }}-warm
+          restore-keys: sheng-macos27-nativemetal-v2-16k-${{ runner.os }}-
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            device/.cache/firmware
+            device/drivers/Ath12kWifi/deps
       - name: Refresh pinned translator checkout
         run: |
           python3 - <<'PYTHON'
@@ -155,7 +164,7 @@ jobs:
       - name: Build images
         id: build-images
         working-directory: device
-        run: scripts/package.sh --os macos-27 --uefi ../uefi-sheng
+        run: scripts/package.sh --os macos-27 --uefi ../uefi-sheng --skip-extract
       - name: Publish shader inventory
         if: always()
         uses: actions/upload-artifact@v4
