@@ -62,9 +62,9 @@ jobs:
       - name: Check out NativeMetal sources
         uses: actions/checkout@v4
         with:
-        repository: UniXNU/NativeMetal
-        ref: 13fdbead63070f54d7f0a95dfbbac80874fc1c81
-        path: NativeMetal
+          repository: UniXNU/NativeMetal
+          ref: 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+          path: NativeMetal
       - name: Check out firmware sources
         uses: actions/checkout@v4
         with:
