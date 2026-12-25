@@ -44,6 +44,8 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
       UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+      NATIVE_METAL_DIR: ${{ github.workspace }}/NativeMetal
+      UNIXNU_NATIVEMETAL_DIR: ${{ github.workspace }}/NativeMetal
     steps:
       - name: Check out device sources
         uses: actions/checkout@v4
@@ -57,6 +59,12 @@ jobs:
           ref: ${{ inputs.core_ref }}
           path: UniXNU
           submodules: recursive
+      - name: Check out NativeMetal sources
+        uses: actions/checkout@v4
+        with:
+        repository: UniXNU/NativeMetal
+        ref: 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+        path: NativeMetal
       - name: Check out firmware sources
         uses: actions/checkout@v4
         with:
