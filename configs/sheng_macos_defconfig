@@ -23,3 +23,5 @@ CONFIG_XNU_NATIVE_ADRENO=y
 # Native 16 KiB CPU page tables (macOS 27.3 binaries and shared cache are natively 16K-signed, so the 4K CS hash cache is disabled).
 CONFIG_XNU_ARM64_16K_PAGES=y
 CONFIG_XNU_NATIVE_CS_HASH_CACHE=n
+CONFIG_XNU_NATIVE_UFS=y
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
