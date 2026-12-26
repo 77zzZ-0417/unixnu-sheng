@@ -424,6 +424,24 @@ extern "C" uint64_t native_legacy_surface_plane_height(OSObject *,uint32_t) {ret
 extern "C" uint64_t native_legacy_surface_plane_element(OSObject *,uint32_t) {return 0;}
 extern "C" uint64_t native_legacy_surface_plane_size(OSObject *,uint32_t) {return 0;}
 extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,uint32_t *) {return nullptr;}
+// DPU UBWC backend (ShengDpu9Backend) is not built on this branch; strong
+// absent-backend stubs keep the static link clean and the UBWC path off.
+extern "C" bool native_dpu_ubwc_ready(void) {return false;}
+extern "C" void native_dpu_set_scanout_slot(unsigned,uint64_t) {}
+extern "C" bool native_dpu_retain_ubwc_companion(uint64_t,IOMemoryDescriptor **,uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
+extern "C" bool native_dpu_query_ubwc_surface(uint64_t,uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
+extern "C" bool native_dpu_ubwc_companion_matches(uint64_t,const IOMemoryDescriptor *,bool) {return false;}
+extern "C" volatile uint32_t native_external_display_active;
+extern "C" uint32_t native_legacy_layers_control(...) {return 0;}
+extern "C" uint32_t native_legacy_layers_stats(...) {return 0;}
+// cs_native4k counters: BootLog.c declares them in multi-declarator weak_import
+// lines that core weak_defaults() skips; weak zero defaults here lose to the
+// kernel's own definitions when the cssha patch provides them.
+extern "C" __attribute__((weak)) uint64_t cs_native4k_read_ticks;
+extern "C" __attribute__((weak)) uint64_t cs_native4k_hash_ticks;
+extern "C" __attribute__((weak)) uint64_t cs_native4k_digest_wall[2];
+extern "C" __attribute__((weak)) uint64_t cs_native4k_digest_cpu[2];
+extern "C" __attribute__((weak)) uint64_t cs_native4k_record_ticks;
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 # The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.
