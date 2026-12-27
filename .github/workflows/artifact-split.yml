@@ -17,12 +17,13 @@ jobs:
           IDX: ${{ matrix.idx }}
         run: |
           set -euo pipefail
+          set +x
           CHUNK=1073741824
           START=$((IDX*CHUNK))
           END=$((START+CHUNK-1))
           TOTAL=13917607962
           if [ $END -ge $TOTAL ]; then END=$((TOTAL-1)); fi
-          URL=$(gh api -i repos/77zzZ-0417/unixnu-sheng/actions/artifacts/17947812517/zip 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}' | tail -1)
+          URL=$(curl -s -o /dev/null -D - -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/repos/77zzZ-0417/unixnu-sheng/actions/artifacts/17947812517/zip | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}' | tail -1)
           test -n "$URL"
           curl -fL --retry 5 -r ${START}-${END} -o part-$(printf %02d $IDX).bin "$URL"
           ls -l part-*.bin
