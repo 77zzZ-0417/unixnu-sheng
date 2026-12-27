@@ -89,6 +89,7 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27.cross
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
@@ -179,7 +180,14 @@ jobs:
           else
             python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           fi
-      - name: Build images
+            - name: Drop stale Mesa build dir without cross file
+                  run: |
+          tree=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree
+                    if [ -f "$tree/build/mesa-tu-macos27/build.ninja" ] && [ ! -f "$tree/build/mesa-tu-macos27.cross" ]; then
+                      echo "Cached Mesa build dir has build.ninja but no mesa-tu-macos27.cross; removing it so Meson reconfigures from scratch"
+                      rm -rf "$tree/build/mesa-tu-macos27"
+                    fi
+          - name: Build images
         id: build-images
         working-directory: device
         run: scripts/package.sh --os macos-27 --uefi ../uefi-sheng
@@ -252,6 +260,7 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27.cross
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
