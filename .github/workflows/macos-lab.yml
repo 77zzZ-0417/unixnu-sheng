@@ -182,7 +182,7 @@ jobs:
           fi
             - name: Drop stale Mesa build dir without cross file
                   run: |
-          tree=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree
+              tree=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree
                     if [ -f "$tree/build/mesa-tu-macos27/build.ninja" ] && [ ! -f "$tree/build/mesa-tu-macos27.cross" ]; then
                       echo "Cached Mesa build dir has build.ninja but no mesa-tu-macos27.cross; removing it so Meson reconfigures from scratch"
                       rm -rf "$tree/build/mesa-tu-macos27"
