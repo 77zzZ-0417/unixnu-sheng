@@ -1,0 +1,35 @@
+name: artifact-split
+on: workflow_dispatch
+permissions:
+  actions: read
+  contents: read
+jobs:
+  part:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        idx: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - name: Download slice
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IDX: ${{ matrix.idx }}
+        run: |
+          set -euo pipefail
+          CHUNK=1073741824
+          START=$((IDX*CHUNK))
+          END=$((START+CHUNK-1))
+          TOTAL=13917607962
+          if [ $END -ge $TOTAL ]; then END=$((TOTAL-1)); fi
+          URL=$(gh api -i repos/77zzZ-0417/unixnu-sheng/actions/artifacts/17947812517/zip 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}' | tail -1)
+          test -n "$URL"
+          curl -fL --retry 5 -r ${START}-${END} -o part-$(printf %02d $IDX).bin "$URL"
+          ls -l part-*.bin
+          sha256sum part-*.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: split-part-${{ matrix.idx }}
+          path: part-*.bin
+          retention-days: 1
+          compression-level: 0
