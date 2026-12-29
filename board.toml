@@ -124,6 +124,7 @@ ramdisk_max_bytes = 199229440
 
 ["adt"."product"."string"]
 "model" = "J120AP"
+"product-soc-name" = "Snapdragon 8 Gen 2"
 "artwork-display-gamut" = "sRGB"
 
 
